@@ -24,10 +24,127 @@ import XCTest
         return remote.space.revision
     }
 }
+
+@MainActor private final class BoardOfflineFixture: BoardOfflineStorage {
+    var identity: String?
+    var cached: SpaceSnapshot?
+    var isPinned: Bool { cached != nil }
+    var fresh = true
+    var isAvailable: Bool { isPinned && fresh }
+    var invalidations = 0
+    var installs = 0
+    init(identity: String) { self.identity = identity }
+    func load() throws -> SpaceSnapshot? { isAvailable ? cached : nil }
+    func save(_ snapshot: SpaceSnapshot, create: Bool) throws {
+        guard identity != nil, create || isPinned else { return }
+        if create { installs += 1 }
+        cached = snapshot
+    }
+    func unpin() throws { cached = nil }
+    func invalidate() { invalidations += 1; cached = nil }
+}
+
 @MainActor final class BoardSessionTests: XCTestCase {
     private func directory() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) }
     private func draft(_ x: Double) -> BoardDocument { var e = BoardElement(kind: .pen, id: "a"); e.x = x; return BoardDocument(elements: [e]) }
     private func session(_ api: BoardServiceFixture, _ dir: URL) -> BoardSession { BoardSession(api: api, spaceID: "s", storageDirectory: dir, validate: { _ in }) }
+    func testPinRequiresFreshMemberFetchAndColdOfflineJournalSyncsAgainstFreshBoard() async throws {
+        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let api = BoardServiceFixture(), store = BoardOfflineFixture(identity: "https://synthetic.invalid\naccount:one")
+        func make(_ api: BoardServiceFixture) -> BoardSession {
+            BoardSession(api: api, spaceID: "s", storageDirectory: dir, offline: store, validate: { _ in })
+        }
+        let online = make(api)
+        try await online.open()
+        XCTAssertFalse(store.isPinned)
+        api.remote.board = draft(1); api.remote.space.revision = 2
+        try await online.pin()
+        XCTAssertEqual(store.cached?.space.revision, 2)
+        XCTAssertEqual(store.installs, 1)
+
+        let cold = BoardServiceFixture()
+        cold.storageIdentity = "unbound-cookie-fingerprint"
+        cold.failure = URLError(.notConnectedToInternet)
+        let reopened = make(cold)
+        try await reopened.open()
+        XCTAssertTrue(reopened.isOffline)
+        XCTAssertFalse(reopened.canUseNetwork)
+        XCTAssertEqual(reopened.board, draft(1))
+        try reopened.edit(draft(7)); await reopened.refresh()
+        XCTAssertEqual(reopened.base, draft(1))
+        XCTAssertEqual(store.cached?.board, draft(1))
+        XCTAssertTrue(cold.saves.isEmpty)
+
+        cold.remote = api.remote
+        var independent = BoardElement(kind: .rectangle, id: "b"); independent.x = 4
+        cold.remote.board.elements.append(independent); cold.remote.space.revision = 3
+        cold.failure = nil
+        cold.fetching = { cold.storageIdentity = api.storageIdentity }
+        await reopened.refresh()
+        XCTAssertTrue(reopened.canUseNetwork)
+        XCTAssertEqual(cold.saveRevisions, [3])
+        XCTAssertEqual(cold.remote.board.element("a")?.x, 7)
+        XCTAssertEqual(cold.remote.board.element("b"), independent)
+    }
+    func testExpiredOrRemovedPinDetachesDraftUntilFreshOnlineAuthorization() async throws {
+        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let api = BoardServiceFixture(), store = BoardOfflineFixture(identity: "https://synthetic.invalid\naccount:one")
+        let session = BoardSession(api: api, spaceID: "s", storageDirectory: dir, offline: store, validate: { _ in })
+        try await session.open(); try await session.pin()
+        api.failure = URLError(.timedOut); await session.refresh()
+        try session.edit(draft(6))
+        store.fresh = false
+        XCTAssertNil(session.snapshot); XCTAssertEqual(session.board, .empty)
+        XCTAssertThrowsError(try session.persist())
+        await session.refresh()
+        XCTAssertFalse(session.authorized); XCTAssertTrue(api.saves.isEmpty)
+        api.failure = nil; try await session.open()
+        XCTAssertEqual(session.board, draft(6))
+    }
+    func testDenialAndReadOnlyResponseNeverFallBackToPin() async throws {
+        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let api = BoardServiceFixture(), store = BoardOfflineFixture(identity: "https://synthetic.invalid\naccount:one")
+        let first = BoardSession(api: api, spaceID: "s", storageDirectory: dir, offline: store, validate: { _ in })
+        try await first.open(); try await first.pin(); try first.edit(draft(5))
+        api.failure = PaperError.http(403, "membership removed")
+        await first.refresh()
+        XCTAssertFalse(first.authorized); XCTAssertFalse(store.isPinned)
+        XCTAssertEqual(store.invalidations, 1); XCTAssertTrue(api.saves.isEmpty)
+
+        api.failure = nil; try await first.open(); try await first.pin()
+        api.remote.space.member = false
+        await first.refresh()
+        XCTAssertEqual(first.snapshot?.space.member, false)
+        XCTAssertFalse(store.isPinned)
+        XCTAssertEqual(first.board, .empty)
+        XCTAssertThrowsError(try first.recoveryData())
+        try first.persist() // Public read must not overwrite the detached draft.
+        XCTAssertEqual(store.invalidations, 2); XCTAssertTrue(api.saves.isEmpty)
+        api.remote.space.member = true
+        await first.refresh()
+        XCTAssertEqual(api.remote.board, draft(5))
+    }
+    func testOfflinePendingSubmissionWaitsForFreshConflictCheck() async throws {
+        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let api = BoardServiceFixture(), store = BoardOfflineFixture(identity: "https://synthetic.invalid\naccount:one")
+        func make() -> BoardSession { BoardSession(api: api, spaceID: "s", storageDirectory: dir, offline: store, validate: { _ in }) }
+        let live = make()
+        try await live.open(); try await live.pin(); try live.edit(draft(1))
+        api.saving = { throw URLError(.networkConnectionLost) }
+        await live.refresh()
+        XCTAssertTrue(live.hasPendingSubmission)
+        api.failure = URLError(.notConnectedToInternet)
+        let cold = make(); try await cold.open()
+        XCTAssertTrue(cold.isOffline); XCTAssertTrue(cold.hasPendingSubmission)
+        XCTAssertTrue(cold.conflicts.isEmpty)
+        try cold.edit(draft(2)); await cold.refresh()
+        XCTAssertEqual(api.saves.count, 1)
+        api.failure = nil; api.saving = nil
+        await cold.refresh()
+        XCTAssertEqual(api.saves.count, 1)
+        XCTAssertTrue(cold.hasPendingSubmission)
+        XCTAssertEqual(cold.conflicts.map(\.id), ["a"])
+    }
     func testFirstAuthorizedFetchMayBindCanonicalAccountIdentity() async throws {
         let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
         let api = BoardServiceFixture(); api.storageIdentity = "https://synthetic.invalid\ncookie:unbound"

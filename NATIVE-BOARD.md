@@ -22,7 +22,7 @@ With Pen selected, Pencil draws and one finger pans; two fingers pan/pinch in ot
 
 Completed board edits and native PencilKit archives are journaled locally before upload, scoped to identity and space. The backward-compatible journal includes an optional pending-submission receipt so a lost upload response cannot discard edits made during the request or silently repeat an uncertain write. Shared conflicts require explicit review, including stale contact intents; raw ink recovery can be exported. A contact that cannot be fully converted retains its entire native drawing instead of saving a partial stroke set. Native archives retain complete PencilKit data, while portable ink is constant-width and sampled to at most 20,000 points.
 
-Original PDFs are not persistently cached. Board media uses ephemeral protected files with a 64 MiB source limit and a 24-million-pixel application limit. These limits do not bound AVPlayer’s internal decoder memory.
+Board snapshots do not download linked papers or external media. The PDF reader can separately pin an immutable original and its authorized metadata; see [Offline use](README.md#offline-use). Board media uses ephemeral protected files with a 64 MiB source limit and a 24-million-pixel application limit. These limits do not bound AVPlayer’s internal decoder memory.
 
 ## Testing and installation
 

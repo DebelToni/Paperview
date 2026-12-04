@@ -10,12 +10,14 @@ import XCTest
     var reads = 0
     var onSave: (() -> Void)?
     var loseSaveAcknowledgement = false
+    var failBeforeSave: Error?
     func metadata(paperID: String) async throws -> PaperMetadata { reads += 1; if let failure { throw failure }; return value }
     func pdf(paperID: String) async throws -> Data { Data("%PDF-fixture".utf8) }
     func save(paperID: String, revision: Int, annotations: [PaperAnnotation]) async throws -> Int {
         saves += 1
         if collisions > 0 { collisions -= 1; value.revision += 1; throw PaperError.http(409, "revision") }
         onSave?(); onSave = nil
+        if let failBeforeSave { throw failBeforeSave }
         guard revision == value.revision else { throw PaperError.http(409, "revision") }
         value.annotations = annotations; value.revision += 1
         if loseSaveAcknowledgement { throw CancellationError() }
@@ -105,7 +107,11 @@ import XCTest
         defer { try? FileManager.default.removeItem(at: dir) }
         let session = PaperSession(api: service, paperID: "p", storageDirectory: dir)
         _ = try await session.open(); try session.edit(note(), id: "a")
+        service.failure = URLError(.networkConnectionLost); await session.refresh()
+        XCTAssertTrue(session.connectionUnavailable)
         service.failure = PaperError.http(403, "denied"); await session.refresh()
+        XCTAssertFalse(session.connectionUnavailable)
+        XCTAssertNil(session.metadata); XCTAssertEqual(service.saves, 0)
         let reads = service.reads; await session.refresh(); XCTAssertEqual(reads, service.reads)
         XCTAssertTrue(session.annotations.isEmpty); XCTAssertThrowsError(try session.edit(note(), id: "a"))
         service.failure = nil; service.storageIdentity = "account-b"
@@ -135,8 +141,21 @@ import XCTest
         let session = PaperSession(api: service, paperID: "p", storageDirectory: dir)
         _ = try await session.open(); try session.edit(note(), id: "a")
         service.failure = URLError(.notConnectedToInternet); await session.flush()
-        XCTAssertEqual(session.annotations, [note()]); service.failure = nil
-        await session.flush(); XCTAssertEqual(service.value.annotations, [note()])
+        XCTAssertTrue(session.connectionUnavailable)
+        XCTAssertEqual(session.annotations, [note()]); XCTAssertEqual(service.saves, 0)
+        let local = note("b")
+        try session.edit([AnnotationEdit(id: local.id, original: nil, value: local, native: Data([1, 2]))])
+        XCTAssertEqual(session.status, "Can’t connect to Space; edits saved on this device")
+        XCTAssertEqual(session.nativeStroke(for: local), Data([1, 2]))
+        service.failure = nil
+        let restored = PaperSession(api: service, paperID: "p", storageDirectory: dir)
+        _ = try await restored.open()
+        XCTAssertEqual(restored.annotations, [note(), local])
+        XCTAssertEqual(restored.nativeStroke(for: local), Data([1, 2]))
+        await session.flush()
+        XCTAssertFalse(session.connectionUnavailable)
+        XCTAssertEqual(session.status, "Saved")
+        XCTAssertEqual(service.value.annotations, [note(), local])
     }
     func testRetriesAreBoundedAndRemoteDeleteConflicts() async throws {
         let service = FakePaperService(), dir = directory()
@@ -220,6 +239,141 @@ import XCTest
         XCTAssertEqual(reopened.conflicts.map(\.id), ["a"])
         XCTAssertNil(reopened.conflicts.first?.local)
     }
+    func testSaveDoesNotStartIfSubmissionCannotBeJournaled() async throws {
+        let service = FakePaperService(), dir = directory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let session = PaperSession(api: service, paperID: "p", storageDirectory: dir)
+        _ = try await session.open(); try session.edit(note(), id: "a")
+        let file = session.journalURL(service.storageIdentity)
+        let draft = try Data(contentsOf: file)
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        await session.flush()
+        XCTAssertEqual(service.saves, 0)
+        XCTAssertEqual(session.annotations, [note()])
+
+        try FileManager.default.removeItem(at: file); try draft.write(to: file)
+        await session.flush()
+        XCTAssertEqual(service.value.annotations, [note()])
+    }
+
+    func testLostAcknowledgementThenUndoSurvivesExpiredAuthAndRequiresChoice() async throws {
+        let service = FakePaperService(), dir = directory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        service.value.selfID = "old-session"
+        let session = PaperSession(api: service, paperID: "p", storageDirectory: dir)
+        _ = try await session.open(); try session.edit(note(), id: "a")
+        service.loseSaveAcknowledgement = true
+        await session.flush() // The server accepted the creation, but the client did not see the ack.
+        try session.edit(nil, id: "a") // Undo after the PUT has returned, not while it is in flight.
+        let url = session.journalURL(service.storageIdentity)
+        let draft = try Data(contentsOf: url)
+        service.failure = PaperError.http(401, "expired")
+        await session.refresh()
+        XCTAssertNil(session.metadata)
+        XCTAssertThrowsError(try session.edit(nil, id: "a"))
+        XCTAssertEqual(try Data(contentsOf: url), draft)
+
+        service.failure = nil; service.loseSaveAcknowledgement = false
+        service.value.selfID = "new-session"
+        service.value.annotations.append(note("remote")); service.value.revision += 1
+        let reopened = PaperSession(api: service, paperID: "p", storageDirectory: dir)
+        _ = try await reopened.open()
+        XCTAssertEqual(reopened.annotations, [note("remote")])
+        XCTAssertEqual(reopened.conflicts.map(\.id), ["a"])
+        XCTAssertNil(reopened.conflicts.first?.local)
+        await reopened.flush()
+        XCTAssertEqual(service.saves, 1)
+        try reopened.resolve(id: "a", keepMine: true)
+        await reopened.flush()
+        XCTAssertEqual(service.value.annotations, [note("remote")])
+    }
+
+    func testUncommittedSaveThenUndoSurvivesRestartUntilRevisionIsFenced() async throws {
+        let service = FakePaperService(), dir = directory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let base = note("a", "original"), archive = Data([1, 2])
+        service.value.annotations = [base]
+        let session = PaperSession(api: service, paperID: "p", storageDirectory: dir)
+        _ = try await session.open()
+        try session.saveNativeStroke(archive, annotation: base)
+        try session.edit(note(), id: "a")
+        service.failBeforeSave = URLError(.timedOut)
+        await session.flush()
+        XCTAssertTrue(session.connectionUnavailable)
+
+        let reopened = PaperSession(api: service, paperID: "p", storageDirectory: dir)
+        _ = try await reopened.open()
+        try reopened.edit(base, id: "a")
+        let restored = PaperSession(api: service, paperID: "p", storageDirectory: dir)
+        _ = try await restored.open()
+        XCTAssertEqual(restored.annotations, [base])
+        XCTAssertEqual(restored.nativeStroke(for: base), archive)
+        XCTAssertEqual(restored.status, "Pending edits")
+        service.failBeforeSave = nil
+        await restored.flush()
+        XCTAssertEqual(service.value.annotations, [base])
+        XCTAssertEqual(service.value.revision, 2) // Same-content PUT fences a delayed request at revision 1.
+        XCTAssertTrue(restored.conflicts.isEmpty)
+        XCTAssertEqual(restored.status, "Saved")
+        await restored.flush()
+        XCTAssertEqual(service.saves, 2)
+    }
+
+    func testDelayedSaveRacingRetryKeepsNewerEditAndOriginalAfterRestart() async throws {
+        let service = FakePaperService(), dir = directory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let session = PaperSession(api: service, paperID: "p", storageDirectory: dir)
+        _ = try await session.open(); try session.edit(note(), id: "a")
+        service.failBeforeSave = URLError(.timedOut)
+        await session.flush()
+
+        let reopened = PaperSession(api: service, paperID: "p", storageDirectory: dir)
+        _ = try await reopened.open()
+        let newer = note("a", "newer"), archive = Data([3, 4])
+        try reopened.edit([AnnotationEdit(id: "a", original: note(), value: newer, native: archive)])
+        service.failBeforeSave = nil
+        service.onSave = {
+            // The original PUT arrives between the retry's GET and its revision check.
+            service.value.annotations = [self.note()]; service.value.revision += 1
+        }
+        await reopened.flush()
+        XCTAssertEqual(service.saves, 2)
+        XCTAssertEqual(service.value.annotations, [note()])
+        XCTAssertEqual(reopened.conflicts.map(\.id), ["a"])
+        XCTAssertNil(reopened.conflicts.first?.original) // An originally absent ID stays absent in the merge base.
+        XCTAssertEqual(reopened.conflicts.first?.local, newer)
+        XCTAssertEqual(reopened.nativeStroke(for: newer), archive)
+        try reopened.resolve(id: "a", keepMine: true)
+        await reopened.flush()
+        XCTAssertEqual(service.value.annotations, [newer])
+        XCTAssertEqual(reopened.nativeStroke(for: newer), archive)
+    }
+
+    func testVersionFourJournalWithoutSubmissionPreservesDraftAndArchive() async throws {
+        let service = FakePaperService(), dir = directory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let base = note("a", "original"), archive = Data([5, 6]), local = note()
+        service.value.annotations = [base]
+        let session = PaperSession(api: service, paperID: "p", storageDirectory: dir)
+        let encode = JSONEncoder()
+        let original = try JSONSerialization.jsonObject(with: encode.encode(base))
+        let value = try JSONSerialization.jsonObject(with: encode.encode(local))
+        let fixture: [String: Any] = [
+            "version": 4, "ownerIdentity": service.storageIdentity, "order": ["a"],
+            "pending": ["a": ["original": original, "local": value]],
+            "archives": ["a": ["annotation": value, "data": archive.base64EncodedString()]]
+        ]
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: fixture).write(to: session.journalURL(service.storageIdentity))
+        _ = try await session.open()
+        XCTAssertEqual(session.annotations, [local])
+        XCTAssertEqual(session.nativeStroke(for: local), archive)
+        await session.flush()
+        XCTAssertEqual(service.value.annotations, [local])
+        XCTAssertEqual(session.nativeStroke(for: local), archive)
+    }
+
     func testInvalidBatchHasNoPartialNotesOrArchives() async throws {
         let service = FakePaperService(), dir = directory()
         defer { try? FileManager.default.removeItem(at: dir) }

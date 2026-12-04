@@ -113,10 +113,14 @@ import CoreImage
     }
     func resume() { guard !disposed else { return }; stopped = false; invalidate(); onChange?() }
     func dispose() { disposed = true; stopped = true; clearContent() }
+    func resetNetworkResources() { clearContent() }
 
     private func checkAccess() -> Bool {
-        guard !disposed, session.authorized, session.snapshot != nil else { clearContent(); return false }
-        guard !stopped else { return false }
+        guard !disposed, !stopped else { return false }
+        // Offline drawing only uses the text layout index. The controller checks
+        // the lease and pin on lifecycle changes/polls and disposes the surface.
+        if session.isOffline { return revision != nil }
+        guard session.authorized, session.snapshot != nil else { clearContent(); return false }
         if revision == nil { invalidate() }
         else if revision != session.snapshot?.space.revision {
             // Metadata/annotation freshness is independent of the active board.
@@ -137,10 +141,10 @@ import CoreImage
         return latest == e
     }
     private func current(_ e: BoardElement, key: String, token: Int) -> Bool {
-        checkAccess() && token == generation && matches(e) && sourceKey(e) == key
+        session.canUseNetwork && checkAccess() && token == generation && matches(e) && sourceKey(e) == key
     }
     func paperInfo(for element: BoardElement) -> PaperInfo? {
-        guard checkAccess(), let id = element.paperId else { return nil }
+        guard session.canUseNetwork, checkAccess(), let id = element.paperId else { return nil }
         return paperIndex[id]
     }
     private func report(_ error: Error, key: String) { if failures.insert(key).inserted { onError?(error) } }
@@ -171,7 +175,7 @@ import CoreImage
         return try dimensions(CGSize(width: max(1, floor(target.width * scale + 1e-8)), height: max(1, floor(target.height * scale + 1e-8))))
     }
     func preview(for element: BoardElement, asset: BoardAsset?, targetSize: CGSize) -> UIImage? {
-        guard checkAccess(), matches(element) else { return nil }
+        guard session.canUseNetwork, checkAccess(), matches(element) else { return nil }
         if let id = element.assetId, asset != fingerprints[id]?.asset { return nil }
         let key = sourceKey(element)
         do {
@@ -222,8 +226,9 @@ import CoreImage
         let token = generation
         let renderRevision = revision
         tasks[key] = Task { [weak self] in
-            guard let self, let id = e.paperId else { return }
+            guard let self else { return }
             defer { if token == self.generation { self.tasks.removeValue(forKey: key); self.onChange?() } }
+            guard session.canUseNetwork, let id = e.paperId else { return }
             do {
                 let metadata = try await api.metadata(paperID: id)
                 guard current(e, key: key, token: token), metadata.paper.spaceID == session.spaceID else { return }
@@ -258,7 +263,7 @@ import CoreImage
         }
     }
     func pdfPageCount(for element: BoardElement) -> Int? {
-        guard checkAccess(), matches(element), let id = element.paperId,
+        guard session.canUseNetwork, checkAccess(), matches(element), let id = element.paperId,
               paperIndex[id] != nil else { return nil }
         if let count = papers[id]?.count { return count }
         let key = sourceKey(element)
@@ -274,7 +279,7 @@ import CoreImage
         return data
     }
     func videoURL(for element: BoardElement) throws -> URL {
-        guard checkAccess(), matches(element),
+        guard session.canUseNetwork, checkAccess(), matches(element),
               let id = element.assetId, let asset = fingerprints[id]?.asset else { throw PaperError.unauthorized }
         let key = sourceKey(element)
         if let movie = movies[key] { return movie.url }

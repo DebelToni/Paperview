@@ -70,6 +70,21 @@ struct AnnotationConflict: Identifiable {
     var remote: PaperAnnotation?
     var original: PaperAnnotation?
 }
+enum SpaceConnection {
+    static let unavailableMessage = "Can’t connect to Space"
+
+    static func isUnavailable(_ error: Error) -> Bool {
+        guard let error = error as? URLError else { return false }
+        switch error.code {
+        case .notConnectedToInternet, .networkConnectionLost, .timedOut,
+             .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
 enum PaperError: Error, LocalizedError {
     case http(Int, String), invalidURL, oversized, invalidResponse, unauthorized, corruptJournal
     var errorDescription: String? {

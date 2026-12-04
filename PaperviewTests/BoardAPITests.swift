@@ -37,6 +37,39 @@ private final class BoardMockProtocol: URLProtocol {
     private let me = Data(#"{"user":{"id":"canonical","email":"test@example.invalid","nickname":"Test","is_admin":false,"approved":true}}"#.utf8)
     private let snapshot = Data(#"{"space":{"id":"s","title":"Fixture","visibility":"private","creator_id":"canonical","revision":1,"member":true,"shared":false,"created_at":0},"board":{"version":1,"elements":[],"assets":{}},"creators":{},"papers":[]}"#.utf8)
     override func tearDown() { BoardMockProtocol.handler = nil; BoardMockProtocol.intercept = nil; super.tearDown() }
+    func testDashboardKeepsVisibleRowsDuringDropoutButClearsOnDenial() async throws {
+        let me = me
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: snapshot) as? [String: Any])
+        let listing = try JSONSerialization.data(withJSONObject: ["spaces": [try XCTUnwrap(payload["space"])], "requests": [], "outgoing": []])
+        let cookie = try XCTUnwrap(HTTPCookie(properties: [.name: "space_session", .value: "synthetic-dashboard", .domain: "fixture.invalid", .path: "/", .secure: "TRUE", .expires: Date().addingTimeInterval(3600), HTTPCookiePropertyKey("HttpOnly"): "TRUE"]))
+        let service = api(cookies: [cookie]); defer { OfflineAccess.shared.revoke(api: service) }
+        let home = SpaceHomeController(api: service); home.loadViewIfNeeded()
+        BoardMockProtocol.handler = { request in (200, request.url!.path == "/api/me" ? me : listing) }
+        await home.refreshListing()
+        XCTAssertEqual(home.tableView.numberOfRows(inSection: 0), 1)
+
+        BoardMockProtocol.handler = { request in
+            if request.url!.path == "/api/me" { return (200, me) }
+            throw URLError(.networkConnectionLost)
+        }
+        await home.refreshListing()
+        XCTAssertEqual(home.navigationItem.prompt, SpaceConnection.unavailableMessage)
+        XCTAssertEqual(home.tableView.numberOfRows(inSection: 0), 1)
+        XCTAssertFalse(home.tableView.allowsSelection)
+        XCTAssertEqual(home.navigationItem.rightBarButtonItem?.isEnabled, false)
+        XCTAssertNil(home.presentedViewController)
+
+        BoardMockProtocol.handler = { request in (200, request.url!.path == "/api/me" ? me : listing) }
+        await home.refreshListing()
+        XCTAssertNil(home.navigationItem.prompt)
+        XCTAssertTrue(home.tableView.allowsSelection)
+        XCTAssertEqual(home.tableView.numberOfRows(inSection: 0), 1)
+
+        BoardMockProtocol.handler = { _ in (403, Data(#"{"detail":"revoked"}"#.utf8)) }
+        await home.refreshListing()
+        XCTAssertNil(home.navigationItem.prompt)
+        XCTAssertEqual(home.tableView.numberOfRows(inSection: 0), 0)
+    }
     func testInvalidIdentifiersNeverReachNetwork() async throws {
         BoardMockProtocol.handler = { _ in XCTFail("Unexpected network"); throw PaperError.invalidResponse }
         let service = api()

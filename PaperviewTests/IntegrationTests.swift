@@ -194,7 +194,7 @@ private final class AuthorityMessageProbe: NSObject, WKScriptMessageHandler {
         PaperMockProtocol.handler = { request in
             if request.url?.path == "/api/me" {
                 meRequests += 1
-                return (200, [:], try JSONSerialization.data(withJSONObject: ["user": ["id": owner]]))
+                return (200, [:], try JSONSerialization.data(withJSONObject: ["user": ["id": owner, "approved": true]]))
             }
             if request.url?.path.hasSuffix("/file") == true { return (200, [:], Data("%PDF-test".utf8)) }
             var value = metadata; value.selfID = selfID
@@ -204,21 +204,24 @@ private final class AuthorityMessageProbe: NSObject, WKScriptMessageHandler {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let first = api("old-token")
-        let session = PaperSession(api: first, paperID: "p", storageDirectory: dir)
-        _ = try await session.open()
         let note = PaperAnnotation(id: "pending", page: 1, type: .pen, color: "#007aff", points: [[0.1, 0.2]])
-        try session.edit(note, id: note.id)
+        do {
+            let session = PaperSession(api: first, paperID: "p", storageDirectory: dir)
+            _ = try await session.open(); try session.edit(note, id: note.id)
+        } // Real rotation closes the old editor before opening another writer for the same journal.
         selfID = "new-session"
         let fresh = api("new-token")
-        let restored = PaperSession(api: fresh, paperID: "p", storageDirectory: dir)
-        _ = try await restored.open()
-        XCTAssertEqual(first.storageIdentity, fresh.storageIdentity)
-        XCTAssertEqual(restored.annotations, [note]); XCTAssertEqual(meRequests, 2)
-        owner = "account-b"; selfID = "other-session"
+        do {
+            let restored = PaperSession(api: fresh, paperID: "p", storageDirectory: dir)
+            _ = try await restored.open()
+            XCTAssertEqual(first.storageIdentity, fresh.storageIdentity)
+            XCTAssertEqual(restored.annotations, [note]); XCTAssertEqual(meRequests, 2)
+            owner = "account-b"; selfID = "other-session"
+            await restored.refresh(); XCTAssertNil(restored.metadata)
+            XCTAssertTrue(restored.annotations.isEmpty)
+        }
         let other = PaperSession(api: api("other-token"), paperID: "p", storageDirectory: dir)
         _ = try await other.open(); XCTAssertTrue(other.annotations.isEmpty)
-        await restored.refresh(); XCTAssertNil(restored.metadata)
-        XCTAssertTrue(restored.annotations.isEmpty)
     }
     func testNativeInkThroughIsolatedServerMergeAndConflict() async throws {
         let env = ProcessInfo.processInfo.environment

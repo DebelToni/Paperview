@@ -48,11 +48,42 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
         boundOwner = owner
         storageIdentity = origin.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "\n" + owner
     }
-    func nativeRequest(target: URL, method: String = "GET", body: Data? = nil, contentType: String = "application/json", limit: Int = 25 * 1024 * 1024, accept: String = "application/json") async throws -> Data {
-        try await nativePayload(target: target, method: method, body: body, contentType: contentType, limit: limit, accept: accept).data
+    var offlineSessionCookie: HTTPCookie? {
+        guard let host = origin.host, ["http", "https"].contains(origin.scheme ?? ""),
+              origin.user == nil, origin.password == nil, origin.query == nil, origin.fragment == nil,
+              origin.path.isEmpty || origin.path == "/" else { return nil }
+        #if DEBUG
+        let loopback = origin.scheme == "http" && ["127.0.0.1", "localhost"].contains(host)
+        #else
+        let loopback = false
+        #endif
+        guard origin.scheme == "https" || loopback else { return nil }
+        // A narrower or parent-domain duplicate could authenticate a different
+        // principal on an API route. Do not issue an offline lease in that case.
+        let sessions = cookies.filter { cookie in
+            cookie.name == "space_session" && cookieDomainMatches(cookie, host: host) &&
+            (cookie.path == "/" || cookie.path == "/api" || cookie.path.hasPrefix("/api/")) &&
+            (!cookie.isSecure || origin.scheme == "https") && (cookie.expiresDate ?? .distantFuture) > Date()
+        }
+        guard sessions.count == 1, let cookie = sessions.first,
+              cookie.domain.lowercased() == host.lowercased(), cookie.path == "/", cookie.isHTTPOnly,
+              loopback || cookie.isSecure, !cookie.value.isEmpty else { return nil }
+        return cookie
+    }
+    private func cookieDomainMatches(_ cookie: HTTPCookie, host: String) -> Bool {
+        let domain = (cookie.domain.hasPrefix(".") ? String(cookie.domain.dropFirst()) : cookie.domain).lowercased()
+        return host.lowercased() == domain || (cookie.domain.hasPrefix(".") && host.lowercased().hasSuffix("." + domain))
+    }
+    private func cookieMatches(_ cookie: HTTPCookie, target: URL) -> Bool {
+        let path = target.path
+        let pathOK = path == cookie.path || (path.hasPrefix(cookie.path) && (cookie.path.hasSuffix("/") || path.dropFirst(cookie.path.count).hasPrefix("/")))
+        return cookieDomainMatches(cookie, host: target.host ?? "") && pathOK && (!cookie.isSecure || target.scheme == "https") && (cookie.expiresDate ?? .distantFuture) > Date()
+    }
+    func nativeRequest(target: URL, method: String = "GET", body: Data? = nil, contentType: String = "application/json", limit: Int = 25 * 1024 * 1024, accept: String = "application/json", idempotencyKey: UUID? = nil) async throws -> Data {
+        try await nativePayload(target: target, method: method, body: body, contentType: contentType, limit: limit, accept: accept, idempotencyKey: idempotencyKey).data
     }
     struct NativePayload { var data: Data; var mimeType: String; var headers: [String: String] = [:] }
-    func nativePayload(target: URL, method: String = "GET", body: Data? = nil, contentType: String = "application/json", limit: Int = 25 * 1024 * 1024, accept: String = "application/json") async throws -> NativePayload {
+    func nativePayload(target: URL, method: String = "GET", body: Data? = nil, contentType: String = "application/json", limit: Int = 25 * 1024 * 1024, accept: String = "application/json", idempotencyKey: UUID? = nil) async throws -> NativePayload {
         guard origin.host != nil, target.scheme == origin.scheme, target.host == origin.host, target.port == origin.port,
               target.user == nil, target.password == nil, target.fragment == nil,
               origin.user == nil, origin.password == nil, origin.query == nil, origin.fragment == nil,
@@ -64,28 +95,34 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
             req.setValue(origin.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")), forHTTPHeaderField: "Origin")
             req.setValue(contentType, forHTTPHeaderField: "Content-Type")
         }
-        let selected = cookies.filter { cookie in
-            let domain = cookie.domain.hasPrefix(".") ? String(cookie.domain.dropFirst()) : cookie.domain
-            let host = target.host ?? ""
-            let domainOK = host == domain || (cookie.domain.hasPrefix(".") && host.hasSuffix("." + domain))
-            let path = target.path
-            let pathOK = path == cookie.path || (path.hasPrefix(cookie.path) && (cookie.path.hasSuffix("/") || path.dropFirst(cookie.path.count).hasPrefix("/")))
-            return domainOK && pathOK && (!cookie.isSecure || target.scheme == "https") && (cookie.expiresDate == nil || cookie.expiresDate! > Date())
-        }
+        if let idempotencyKey { req.setValue(idempotencyKey.uuidString.lowercased(), forHTTPHeaderField: "Idempotency-Key") }
+        let selected = cookies.filter { cookieMatches($0, target: target) }
         for (key, value) in HTTPCookie.requestHeaderFields(with: selected) { req.setValue(value, forHTTPHeaderField: key) }
         if let body, body.count > (contentType.hasPrefix("multipart/") ? 41 * 1024 * 1024 : 25 * 1024 * 1024) { throw PaperError.oversized }
-        return try await Self.transfer(req, session: session, redirect: redirect, limit: limit)
+        try Task.checkCancellation()
+        do { return try await Self.transfer(req, session: session, redirect: redirect, limit: limit) }
+        catch {
+            if target.path == "/api/me", (error as? PaperError)?.deniesAccess == true { OfflineAccess.shared.denyAccount(api: self) }
+            throw error
+        }
     }
     // Keep bounded streaming off the UI actor, including PDF byte iteration.
     private nonisolated static func transfer(_ request: URLRequest, session: URLSession, redirect: NoRedirect, limit: Int) async throws -> NativePayload {
         let (bytes, response) = try await session.bytes(for: request, delegate: redirect)
         guard let http = response as? HTTPURLResponse, http.url == request.url else { throw PaperError.invalidResponse }
-        guard response.expectedContentLength <= limit else { throw PaperError.oversized }
         var data = Data()
-        for try await byte in bytes {
-            guard data.count < limit else { throw PaperError.oversized }; data.append(byte)
+        let succeeded = (200..<300).contains(http.statusCode)
+        do {
+            guard response.expectedContentLength <= limit else { throw PaperError.oversized }
+            for try await byte in bytes {
+                guard data.count < limit else { throw PaperError.oversized }; data.append(byte)
+            }
+        } catch where !succeeded {
+            // An error body may be oversized, truncated or cancelled. Once
+            // received, its HTTP status must not become an offline fallback.
+            throw PaperError.http(http.statusCode, HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
         }
-        guard (200..<300).contains(http.statusCode) else {
+        guard succeeded else {
             struct Detail: Decodable { var detail: String }
             throw PaperError.http(http.statusCode, (try? JSONDecoder().decode(Detail.self, from: data).detail) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
         }
@@ -102,13 +139,20 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
             guard let grant = metadata.selfID, !grant.isEmpty else { throw PaperError.unauthorized }
             owner = "guest:" + grant
         } else {
-            struct User: Decodable { var id: String }
+            struct User: Decodable { var id: String; var approved: Bool }
             struct Me: Decodable { var user: User? }
-            let me = try JSONDecoder().decode(Me.self, from: await request("me", me: true))
+            let me: Me
+            do { me = try JSONDecoder().decode(Me.self, from: await request("me", me: true)) }
+            catch where !metadata.canEdit && SpaceConnection.isUnavailable(error) {
+                // The paper already returned a fresh downgrade. A later identity outage cannot restore a member pin.
+                throw PaperError.unauthorized
+            }
             if let user = me.user {
+                guard user.approved else { OfflineAccess.shared.denyAccount(api: self); throw PaperError.unauthorized }
                 guard !user.id.isEmpty else { throw PaperError.invalidResponse }
                 owner = "account:" + user.id
             } else {
+                if offlineSessionCookie != nil { OfflineAccess.shared.denyAccount(api: self) }
                 guard !metadata.canEdit else { throw PaperError.unauthorized }
                 owner = "anonymous"
             }

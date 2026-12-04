@@ -6,6 +6,13 @@ import UIKit
     var onOpenPaper: ((String) -> Void)?
     var onSignIn: (() -> Void)?
     var onAccount: (() -> Void)?
+    var onLibrary: (() -> Void)?
+    var onUploads: (() -> Void)?
+    var onRefresh: ((OfflineAccess.Lease?, Bool) -> Void)?
+    var onDenied: (() -> Void)?
+    private var generation = 0
+    private let downloads = UIBarButtonItem(image: UIImage(systemName: "arrow.down.circle"), style: .plain, target: nil, action: nil)
+    private let imports = UIBarButtonItem(image: UIImage(systemName: "tray.and.arrow.up"), style: .plain, target: nil, action: nil)
     private var user: SpaceIdentity?
     private var listing: SpaceListing?
     private let tabs = UISegmentedControl(items: ["Spaces", "Discover", "Requests"])
@@ -20,29 +27,77 @@ import UIKit
         navigationItem.titleView = tabs; tabs.selectedSegmentIndex = 0
         tabs.addTarget(self, action: #selector(changeTab), for: .valueChanged)
         navigationItem.leftBarButtonItem = UIBarButtonItem(title: "Account", style: .plain, target: self, action: #selector(account))
-        navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .add, target: self, action: #selector(create))
+        let add = UIBarButtonItem(barButtonSystemItem: .add, target: self, action: #selector(create))
+        downloads.target = self; downloads.action = #selector(library); downloads.accessibilityLabel = "Offline library"; downloads.accessibilityIdentifier = "space.offline"
+        imports.target = self; imports.action = #selector(uploads); imports.accessibilityLabel = "PDF uploads"; imports.accessibilityIdentifier = "space.uploads"
+        navigationItem.rightBarButtonItems = [add, imports, downloads]
+        updateOfflineActions()
         refreshControl = UIRefreshControl(); refreshControl?.addTarget(self, action: #selector(reloadData), for: .valueChanged)
     }
+    @objc private func library() { guard OfflineAccess.current(api: api) != nil else { return }; onLibrary?() }
+    @objc private func uploads() { guard OfflineAccess.current(api: api) != nil else { return }; onUploads?() }
+    private func updateOfflineActions() {
+        let allowed = OfflineAccess.current(api: api) != nil
+        downloads.isHidden = !allowed; imports.isHidden = !allowed
+    }
+    func invalidateSession() { generation += 1; user = nil; listing = nil; if isViewLoaded { updateOfflineActions(); tableView.reloadData() } }
     override func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated); reloadData()
+        super.viewWillAppear(animated)
+        if navigationItem.prompt == SpaceConnection.unavailableMessage { displayOfflineListing() }
+        reloadData()
         timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in Task { @MainActor in self?.reloadData() } }
     }
     override func viewWillDisappear(_ animated: Bool) { super.viewWillDisappear(animated); timer?.invalidate(); timer = nil }
+    private func displayOfflineListing() {
+        let lease = OfflineAccess.shared.lease(for: api)
+        listing = lease.map { SpaceListing(spaces: $0.spaces, requests: [], outgoing: []) }
+        tabs.selectedSegmentIndex = 0
+        showConnectionUnavailable(true)
+    }
     @objc private func changeTab() { tableView.reloadData() }
     @objc private func account() { if user == nil { onSignIn?() } else { onAccount?() } }
     @objc private func reloadData() {
+        Task { await refreshListing() }
+    }
+    func refreshListing() async {
         guard !busy else { return }; busy = true
-        Task {
-            defer { busy = false; refreshControl?.endRefreshing() }
-            do {
-                let identity = try await api.identity()
-                let data = try await api.listing()
-                user = identity; listing = data
-                if identity == nil { tabs.selectedSegmentIndex = 1 }
-                navigationItem.leftBarButtonItem?.title = identity == nil ? "Sign in" : "Account"
-                tableView.backgroundView = nil; tableView.reloadData()
-            } catch { user = nil; listing = nil; tableView.reloadData(); showError(error) }
+        defer { busy = false; refreshControl?.endRefreshing() }
+        let ticket = generation
+        do {
+            let identity = try await api.identity()
+            let data = try await api.listing()
+            guard generation == ticket else { return }
+            if let identity { try OfflineAccess.shared.record(api: api, user: identity, listing: data) }
+            else { OfflineAccess.shared.revoke(api: api) }
+            onRefresh?(OfflineAccess.shared.lease(for: api), true)
+            user = identity; listing = data
+            if identity == nil { tabs.selectedSegmentIndex = 1 }
+            navigationItem.leftBarButtonItem?.title = identity == nil ? "Sign in" : "Account"
+            showConnectionUnavailable(false)
+        } catch {
+            guard generation == ticket else { return }
+            if SpaceConnection.isUnavailable(error) {
+                onRefresh?(OfflineAccess.shared.lease(for: api), false)
+                displayOfflineListing()
+            } else {
+                if (error as? PaperError)?.deniesAccess == true { OfflineAccess.shared.denyAccount(api: api) }
+                else { OfflineAccess.shared.suspend(api: api) }
+                onDenied?()
+                user = nil; listing = nil
+                navigationItem.leftBarButtonItem?.title = "Sign in"
+                showConnectionUnavailable(false)
+                showError(error)
+            }
         }
+    }
+    private func showConnectionUnavailable(_ unavailable: Bool) {
+        updateOfflineActions()
+        navigationItem.prompt = unavailable ? SpaceConnection.unavailableMessage : nil
+        navigationItem.leftBarButtonItem?.isEnabled = !unavailable
+        navigationItem.rightBarButtonItem?.isEnabled = !unavailable
+        tabs.isEnabled = !unavailable
+        tableView.allowsSelection = !unavailable
+        tableView.reloadData()
     }
     private var spaces: [SpaceSummary] { listing?.spaces.filter { tabs.selectedSegmentIndex == 0 ? $0.member : !$0.member } ?? [] }
     override func numberOfSections(in tableView: UITableView) -> Int { tabs.selectedSegmentIndex == 2 ? 2 : 1 }

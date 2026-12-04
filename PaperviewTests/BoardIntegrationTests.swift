@@ -44,26 +44,31 @@ import XCTest
         let remote = SpaceAPI(origin: origin, cookies: cookies)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let a = BoardSession(api: apiA, spaceID: fixture.spaceID, storageDirectory: root.appendingPathComponent("a"))
+        // A second device has its own process. Model its writes through a separate
+        // real API client rather than booting two editors under this process's journal lock.
         let b = BoardSession(api: apiB, spaceID: fixture.spaceID, storageDirectory: root.appendingPathComponent("b"))
         let ids = [UUID().uuidString, UUID().uuidString]
         do {
-            try await a.open(); try await b.open()
+            let firstBase = try await apiA.space(id: fixture.spaceID)
+            try await b.open()
             var first = BoardElement(kind: .rectangle, id: ids[0]); first.width = 120; first.height = 80
             var second = BoardElement(kind: .rectangle, id: ids[1]); second.width = 90; second.height = 60; second.x = 150
-            let engineA = try BoardEngine(board: a.board), engineB = try BoardEngine(board: b.board)
-            try a.edit(engineA.apply(.put([first]))); try b.edit(engineB.apply(.put([second])))
-            await a.refresh(); await b.refresh()
+            let engineA = try BoardEngine(board: firstBase.board), engineB = try BoardEngine(board: b.board)
+            try b.edit(engineB.apply(.put([second])))
+            _ = try await apiA.saveBoard(id: fixture.spaceID, revision: firstBase.space.revision, board: engineA.apply(.put([first])))
+            await b.refresh()
             let merged = try await remote.space(id: fixture.spaceID)
             XCTAssertEqual(merged.board.element(ids[0])?.deleted, false)
             XCTAssertEqual(merged.board.element(ids[1])?.deleted, false)
-            XCTAssertFalse(a.dirty); XCTAssertFalse(b.dirty)
-            await a.refresh(); await b.refresh()
-            var changeA = try XCTUnwrap(a.board.element(ids[0])), changeB = try XCTUnwrap(b.board.element(ids[0]))
+            XCTAssertFalse(b.dirty)
+            await b.refresh()
+            let conflictBase = try await apiA.space(id: fixture.spaceID)
+            var changeA = try XCTUnwrap(conflictBase.board.element(ids[0])), changeB = try XCTUnwrap(b.board.element(ids[0]))
             changeA.stroke = "#ff0000"; changeB.stroke = "#0000ff"
-            let nextA = try BoardEngine(board: a.board), nextB = try BoardEngine(board: b.board)
-            try a.edit(nextA.apply(.put([changeA]))); try b.edit(nextB.apply(.put([changeB])))
-            await a.refresh(); await b.refresh()
+            let nextA = try BoardEngine(board: conflictBase.board), nextB = try BoardEngine(board: b.board)
+            try b.edit(nextB.apply(.put([changeB])))
+            _ = try await apiA.saveBoard(id: fixture.spaceID, revision: conflictBase.space.revision, board: nextA.apply(.put([changeA])))
+            await b.refresh()
             XCTAssertTrue(b.conflicts.contains { $0.id == ids[0] })
             let after = try await remote.space(id: fixture.spaceID)
             XCTAssertEqual(after.board.element(ids[0])?.stroke, changeA.stroke)

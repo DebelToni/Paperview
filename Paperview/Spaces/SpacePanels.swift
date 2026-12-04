@@ -1,26 +1,20 @@
 import UIKit
-import UniformTypeIdentifiers
 
 @MainActor enum SpacePanels {
     static func presentAccount(from: UIViewController, api: SpaceAPI, onSignOut: @escaping () -> Void) {
         from.present(UINavigationController(rootViewController: SpaceAccountController(api: api, onSignOut: onSignOut)), animated: true)
     }
-    enum Kind { case settings, history, papers, agents, imports }
+    enum Kind { case settings, history, papers, agents }
     static func present(kind: Kind, from: UIViewController, api: SpaceAPI, session: BoardSession, onOpenPaper: ((String) -> Void)? = nil, onAddPaper: (() -> Void)? = nil) {
-        guard let snapshot = session.snapshot, session.authorized else { return }
+        guard let snapshot = session.snapshot, session.canUseNetwork else { return }
         let panel = SpacePanelController(kind: kind, api: api, session: session, snapshot: snapshot)
         panel.onOpenPaper = onOpenPaper; panel.onAddPaper = onAddPaper
         let navigation = UINavigationController(rootViewController: panel); navigation.modalPresentationStyle = .pageSheet
         from.present(navigation, animated: true)
     }
-    static func presentSettings(from: UIViewController, api: SpaceAPI, session: BoardSession) { present(kind: .settings, from: from, api: api, session: session) }
-    static func presentHistory(from: UIViewController, api: SpaceAPI, session: BoardSession) { present(kind: .history, from: from, api: api, session: session) }
-    static func presentPapers(from: UIViewController, api: SpaceAPI, session: BoardSession, onOpenPaper: ((String) -> Void)? = nil, onAddPaper: (() -> Void)? = nil) { present(kind: .papers, from: from, api: api, session: session, onOpenPaper: onOpenPaper, onAddPaper: onAddPaper) }
-    static func presentAgents(from: UIViewController, api: SpaceAPI, session: BoardSession) { present(kind: .agents, from: from, api: api, session: session) }
-    static func presentImports(from: UIViewController, api: SpaceAPI, session: BoardSession) { present(kind: .imports, from: from, api: api, session: session) }
 }
 
-@MainActor private final class SpacePanelController: UITableViewController, UIDocumentPickerDelegate {
+@MainActor private final class SpacePanelController: UITableViewController {
     struct Row { var title: String; var detail: String? = nil; var action: () -> Void }
     let kind: SpacePanels.Kind; let api: SpaceAPI; let session: BoardSession
     var snapshot: SpaceSnapshot; var rows: [Row] = []; var history: [SpaceHistory] = []; var agents: [SpaceAgent] = []
@@ -35,7 +29,7 @@ import UniformTypeIdentifiers
         super.viewDidLoad(); view.backgroundColor = .white
         navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .done, target: self, action: #selector(close))
         navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .refresh, target: self, action: #selector(load))
-        switch kind { case .settings: title = "Space settings"; case .history: title = "History"; case .papers: title = "Papers"; case .agents: title = "Agent access"; case .imports: title = "Add PDF" }
+        switch kind { case .settings: title = "Space settings"; case .history: title = "History"; case .papers: title = "Papers"; case .agents: title = "Agent access" }
         if kind == .papers {
             tableView.accessibilityIdentifier = "board.papers-list"
             if snapshot.space.member, onAddPaper != nil {
@@ -53,7 +47,10 @@ import UniformTypeIdentifiers
     }
     @objc private func load() {
         run {
-            self.snapshot = try await self.api.space(id: self.snapshot.space.id)
+            let remote = try await self.api.space(id: self.snapshot.space.id)
+            if self.snapshot.space.member, !remote.space.member { await self.session.refresh(); self.close(); return }
+            guard self.session.canUseNetwork else { return }
+            self.snapshot = remote
             switch self.kind {
             case .history: self.history = try await self.api.history(id: self.snapshot.space.id)
             case .agents: self.agents = try await self.api.agents(id: self.snapshot.space.id)
@@ -77,10 +74,6 @@ import UniformTypeIdentifiers
         case .agents:
             rows.append(Row(title: "Create access") { [weak self] in self?.createAgent() })
             for agent in agents { rows.append(Row(title: agent.name, detail: agent.revokedAt == nil ? "Revoke" : "Revoked") { [weak self] in if agent.revokedAt == nil { self?.revoke(agent) } }) }
-        case .imports:
-            rows.append(Row(title: "Choose PDF") { [weak self] in self?.choosePDF() })
-            rows.append(Row(title: "Import arXiv") { [weak self] in self?.importURL(arxiv: true) })
-            rows.append(Row(title: "Import PDF URL") { [weak self] in self?.importURL(arxiv: false) })
         }
         if kind == .papers, rows.isEmpty {
             let empty = UILabel(); empty.text = "No papers"; empty.textAlignment = .center; empty.font = .preferredFont(forTextStyle: .body)
@@ -97,11 +90,12 @@ import UniformTypeIdentifiers
     }
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) { tableView.deselectRow(at: indexPath, animated: true); guard !busy else { return }; rows[indexPath.row].action() }
     private func run(_ action: @escaping @MainActor () async throws -> Void) {
-        guard !busy else { return }; busy = true; navigationItem.leftBarButtonItem?.isEnabled = false
+        guard !busy, session.canUseNetwork else { return }; busy = true; navigationItem.leftBarButtonItem?.isEnabled = false
         Task {
             defer { busy = false; navigationItem.leftBarButtonItem?.isEnabled = true }
+            guard session.canUseNetwork else { return }
             do { try await action() } catch {
-                if (error as? PaperError)?.deniesAccess == true { session.invalidateAccess(); rows = []; tableView.reloadData() }
+                if (error as? PaperError)?.deniesAccess == true { session.reportDenial(error); rows = []; tableView.reloadData() }
                 message(error.localizedDescription)
             }
         }
@@ -183,22 +177,6 @@ import UniformTypeIdentifiers
         action.image = UIImage(systemName: paper.isRead == true ? "circle" : "checkmark.circle")
         let configuration = UISwipeActionsConfiguration(actions: [action]); configuration.performsFirstActionWithFullSwipe = false
         return configuration
-    }
-    private func importURL(arxiv: Bool) {
-        guard snapshot.space.member else { return }
-        prompt(arxiv ? "arXiv URL" : "PDF URL") { [weak self] url in self?.run { guard let self else { return }; _ = try await self.api.importPaper(id: self.snapshot.space.id, url: url, arxiv: arxiv); await self.session.refresh(); self.loadAfterMutation() } }
-    }
-    private func choosePDF() { guard snapshot.space.member else { return }; let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.pdf], asCopy: true); picker.delegate = self; picker.allowsMultipleSelection = false; present(picker, animated: true) }
-    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        guard let url = urls.first else { return }
-        run {
-            let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
-            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            guard size <= 40 * 1024 * 1024 else { throw PaperError.oversized }
-            let data = try Data(contentsOf: url, options: .mappedIfSafe)
-            _ = try await self.api.uploadPDF(id: self.snapshot.space.id, data: data, filename: url.lastPathComponent)
-            await self.session.refresh(); self.loadAfterMutation()
-        }
     }
 }
 

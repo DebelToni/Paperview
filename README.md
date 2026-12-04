@@ -61,8 +61,18 @@ Choose an available iPad simulator from `xcrun simctl list devices available`. T
 - Continuous PDF scrolling and zoom, native Pencil ink, highlighter, text, erasing, undo/redo, shared annotations and annotated PDF export.
 - Shared annotation edits synchronize with Space. Independent edits merge; conflicting edits require an explicit choice.
 - Completed native edits are journaled locally before upload. Pending edits are scoped to the authorized account and paper.
-- Opening a paper requires a connection and authorization. Original PDFs are not persistently cached for offline reading. An already-open paper can retain completed handwriting during a connection failure.
+- Members can keep selected papers and boards on this device. See [Offline use](#offline-use).
 - Questions marked in pink are saved annotations, not AI requests.
+
+## Offline use
+
+While online, open a member paper and choose **More → Keep offline**, or open a board and choose **More → Save board offline**. Open **Offline library** on the dashboard to find those downloads after quitting and relaunching the app. A board download includes its document and embedded assets, not every linked PDF, external video, or interactive HTML page. Download individual papers separately. Presence, invitations, sharing, and remote imports require Space.
+
+To import a local PDF without a connection, open **PDF uploads** on the dashboard, tap **+**, choose a joined space and select a file from Files. Paperview keeps the original bytes until Space acknowledges the upload. While Paperview is in the foreground it retries on reconnect, including after relaunch. The paper appears in the destination’s **Papers** list. A lost response does not create a second paper. The server must support keyed offline uploads; an older server leaves the file queued rather than risking a duplicate. Limits are 40 MiB per PDF and 10 files or 120 MiB in the queue.
+
+Downloads require the same signed-in member session, unexpired cookie, and membership and document checks made within the last 24 hours. An offline iPad cannot learn of a revocation until it reconnects. A confirmed denial locks the affected content. Sign-out removes downloads but does not silently delete unsent work. Guest and public viewers cannot download for offline access. Downloaded files are protected on device and excluded from backup; removing a download does not delete the original in Space. The library holds up to 48 downloads or 256 MiB per account.
+
+Offline edits use the same local journals and revision checks as online edits. After reconnect, keep the app open to let it check access and sync. If someone changed the same mark or board object, reopen the document and choose which version to keep. Uninstalling Paperview removes local copies and pending work.
 
 ## License
 

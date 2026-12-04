@@ -282,6 +282,8 @@ import PencilKit
     }()
     private var overlays: [Int: ReaderPageView] = [:]
     private var task: Task<Void, Never>?
+    private var accessMonitor: Task<Void, Never>?
+    private var offlineAction: Task<Void, Never>?
     private var opening: Task<Void, Never>?
     private var isOpening = false
     private var actionTask: Task<Void, Never>?
@@ -334,11 +336,11 @@ import PencilKit
 
     func invalidateAccess() {
         saveViewport()
-        task?.cancel(); opening?.cancel(); actionTask?.cancel()
+        task?.cancel(); accessMonitor?.cancel(); offlineAction?.cancel(); opening?.cancel(); actionTask?.cancel()
         stopPresenting(); session.invalidateAccess()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    deinit { task?.cancel(); opening?.cancel(); actionTask?.cancel(); NotificationCenter.default.removeObserver(self) }
+    deinit { task?.cancel(); accessMonitor?.cancel(); offlineAction?.cancel(); opening?.cancel(); actionTask?.cancel(); NotificationCenter.default.removeObserver(self) }
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = UIColor(white: 0.96, alpha: 1)
@@ -372,14 +374,14 @@ import PencilKit
             guard let self, type != .pencil, self.session.metadata != nil,
                   let page = self.pdfView.page(for: point, nearest: false) else { return }
             // The text recognizer owns its editor and creator message, avoiding two alerts.
-            if self.tool == .text && self.session.metadata?.canEdit == true { return }
+            if self.tool == .text && self.session.canEdit { return }
             if let document = self.pdfView.document,
                let overlay = self.overlays[document.index(for: page) + 1],
                let id = overlay.annotationID(at: overlay.convert(point, from: self.pdfView),
                                              tolerance: self.inspectionTolerance(overlay)) {
                 self.showCreator(id: id); return
             }
-            guard ReaderLinks.allows(type, tool: self.tool, editing: self.session.metadata?.canEdit == true),
+            guard ReaderLinks.allows(type, tool: self.tool, editing: self.session.canEdit),
                   let annotation = ReaderLinks.link(on: page, at: self.pdfView.convert(point, to: page)) else { return }
             self.followID = nil
             ReaderLinks.activate(annotation, in: self.pdfView, open: self.openOriginalLink)
@@ -399,7 +401,7 @@ import PencilKit
         visible = true; startPolling()
     }
     override func viewWillDisappear(_ animated: Bool) {
-        super.viewWillDisappear(animated); saveViewport(); visible = false; task?.cancel(); task = nil; opening?.cancel(); actionTask?.cancel()
+        super.viewWillDisappear(animated); saveViewport(); visible = false; stopPolling(); opening?.cancel(); actionTask?.cancel(); offlineAction?.cancel()
         dismissCreator()
         stopPresenting(); persist(); let retained = session
         Task { await retained.flush() }
@@ -481,13 +483,13 @@ import PencilKit
             if let document = pdfView.document, let page = document.page(at: min(document.pageCount - 1, max(0, position().page - 1 + delta))) { pdfView.go(to: page) }
         } else if key.modifierFlags.contains(.command) {
             switch input {
-            case "z": if session.metadata?.canEdit == true { key.modifierFlags.contains(.shift) ? redo() : undo() }
+            case "z": if session.canEdit { key.modifierFlags.contains(.shift) ? redo() : undo() }
             case "+", "=": changeZoom(1.2)
             case "-": changeZoom(1 / 1.2)
             case "0": changeZoom(nil)
             default: break
             }
-        } else if session.metadata?.canEdit == true {
+        } else if session.canEdit {
             let tools: [String: ReaderTool] = ["p": .pen, "q": .question, "h": .highlight, "v": .select, "t": .text, "e": .erase]
             if let choice = tools[input] { setTool(choice) }
         }
@@ -509,7 +511,7 @@ import PencilKit
     }
     @objc private func background() {
         saveViewport()
-        task?.cancel(); task = nil; actionTask?.cancel()
+        stopPolling(); actionTask?.cancel(); offlineAction?.cancel()
         stopPresenting(); persist()
         let retained = session; Task { await retained.flush() }
     }
@@ -518,10 +520,13 @@ import PencilKit
         guard presentingPosition || presenceRequest != nil else { return }
         presentingPosition = false; buildToolbar()
         let api = api, id = paperID, lastPosition = position(), previous = presenceRequest
+        guard session.metadata != nil, !session.connectionUnavailable else { previous?.cancel(); presenceRequest = nil; return }
         // Order the final false after any in-flight true, without retaining the reader.
-        presenceRequest = Task {
+        presenceRequest = Task { [weak session] in
             if let previous { _ = try? await previous.value }
-            return try await api.presence(paperID: id, presenting: false, position: lastPosition)
+            guard session?.metadata != nil else { throw PaperError.unauthorized }
+            do { return try await api.presence(paperID: id, presenting: false, position: lastPosition) }
+            catch { session?.handleServerError(error); throw error }
         }
     }
     private func publishPresence(presenting: Bool, position: ReadingPosition) async throws -> PresenceResponse {
@@ -553,12 +558,18 @@ import PencilKit
             defer { isOpening = false; buildToolbar() }
             do {
                 let data = try await session.open()
-                guard !Task.isCancelled else { return }
+                session.recheckAccess()
+                guard !Task.isCancelled, session.metadata != nil else { return }
+                if session.openedOffline { followID = nil }
                 guard let document = PDFDocument(data: data), document.pageCount > 0 else { throw PaperError.invalidResponse }
                 pdfView.document = document; view.layoutIfNeeded(); pdfView.layoutDocumentView(); configureZoomLimits(); status.isHidden = true; restoreViewport(); changed()
                 // Stop following only for intentional direct manipulation, never programmatic seeks.
                 for scroll in scrollViews(pdfView) { scroll.panGestureRecognizer.addTarget(self, action: #selector(scrolled(_:))); scroll.pinchGestureRecognizer?.addTarget(self, action: #selector(scrolled(_:))) }
-            } catch { status.isHidden = false; status.text = error.localizedDescription + "\nUse Retry to reopen."; buildToolbar() }
+            } catch {
+                status.isHidden = false
+                let message = SpaceConnection.isUnavailable(error) ? SpaceConnection.unavailableMessage : error.localizedDescription
+                status.text = message + "\nUse Retry to reopen."; buildToolbar()
+            }
         }
     }
     private func scrollViews(_ root: UIView) -> [UIScrollView] {
@@ -569,7 +580,19 @@ import PencilKit
         if gesture.state == .ended || gesture.state == .cancelled { saveViewport() }
     }
     private func startPolling() {
-        guard task == nil, visible, UIApplication.shared.applicationState == .active else { return }
+        guard visible, UIApplication.shared.applicationState == .active else { return }
+        session.recheckAccess()
+        if accessMonitor == nil {
+            // A pending request or Pencil contact cannot postpone local access expiry.
+            accessMonitor = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    session.recheckAccess()
+                }
+            }
+        }
+        guard task == nil else { return }
         task = Task { [weak self] in
             while !Task.isCancelled {
                 guard self != nil else { return }
@@ -578,11 +601,14 @@ import PencilKit
             }
         }
     }
+    private func stopPolling() {
+        task?.cancel(); task = nil; accessMonitor?.cancel(); accessMonitor = nil
+    }
     private func pollOnce() async {
         guard visible, session.metadata != nil, UIApplication.shared.applicationState == .active, !contact else { return }
         saveViewport()
         await session.refresh()
-        if !Task.isCancelled && visible && UIApplication.shared.applicationState == .active && !contact { await updatePresence() }
+        if !session.connectionUnavailable && !Task.isCancelled && visible && UIApplication.shared.applicationState == .active && !contact { await updatePresence() }
     }
     private func changed() {
         guard isViewLoaded else { return }
@@ -594,7 +620,9 @@ import PencilKit
             pdfView.document = nil
             nativeHistory.removeAll(); capturedBases.removeAll(); undoStack.removeAll(); redoStack.removeAll()
             presentingPosition = false; followID = nil; currentPresenters = []
-            if let alert = presentedViewController as? UIAlertController { alert.textFields?.forEach { $0.text = "" }; alert.dismiss(animated: false) }
+            presenceRequest?.cancel(); presenceRequest = nil; offlineAction?.cancel(); actionTask?.cancel()
+            if let alert = presentedViewController as? UIAlertController { alert.textFields?.forEach { $0.text = "" } }
+            presentedViewController?.dismiss(animated: false)
             conflictShown = nil
             status.isHidden = false; status.text = session.status
         }
@@ -629,7 +657,9 @@ import PencilKit
         item.accessibilityIdentifier = identifier; return item
     }
     private func buildToolbar() {
-        let signature = [tool.rawValue, String(session.metadata?.canEdit ?? false), String(session.metadata?.guest ?? true), String(session.metadata?.paper.isRead ?? false),
+        let pinned = session.isPinned, canPin = session.canPin, online = !session.connectionUnavailable
+        let signature = [tool.rawValue, String(session.canEdit), String(session.metadata?.guest ?? true), String(session.metadata?.paper.isRead ?? false),
+                         String(pinned), String(canPin), String(online), String(offlineAction != nil),
                          readerError ?? session.status, followID ?? "", String(presentingPosition), String(pdfView.document == nil), String(isOpening),
                          currentPresenters.sorted { $0.id < $1.id }.map { $0.id + $0.nickname }.joined(separator: "|"),
                          String(position().page), String(pdfView.document?.pageCount ?? 0), String(Double(thickness)), colors[tool] ?? "",
@@ -649,7 +679,7 @@ import PencilKit
             counter.accessibilityValue = "\(page) of \(count)"; items.append(counter)
             let next = button("chevron.right", "Next page") { [weak self] in self?.navigatePage(1) }
             next.isEnabled = page < count; items.append(next)
-            if session.metadata?.canEdit == true {
+            if session.canEdit {
                 for choice in ReaderTool.allCases {
                     let item = button(choice.symbol, choice.rawValue.capitalized) { [weak self] in self?.setTool(choice) }
                     item.accessibilityIdentifier = "reader.tool." + choice.rawValue
@@ -692,17 +722,36 @@ import PencilKit
                 UIAction(title: "Reset zoom", image: UIImage(systemName: "arrow.up.left.and.arrow.down.right")) { [weak self] _ in self?.changeZoom(nil) }
             ]
             if readerError != nil { actions.append(UIAction(title: "Retry saving") { [weak self] _ in self?.persist() }) }
-            if session.metadata?.guest == false && session.metadata?.canEdit == true {
+            if pinned {
+                actions.append(UIAction(title: "Remove download", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+                    guard let self else { return }
+                    do { try session.unpin() } catch { showError(error) }
+                })
+            } else if canPin {
+                actions.append(UIAction(title: "Keep offline", image: UIImage(systemName: "arrow.down.circle"), attributes: offlineAction == nil ? [] : .disabled) { [weak self] _ in self?.pinPaper() })
+            }
+            if online && session.metadata?.guest == false && session.canEdit {
                 actions.append(UIAction(title: presentingPosition ? "Stop presenting" : "Present", state: presentingPosition ? .on : .off) { [weak self] _ in self?.togglePresentation() })
                 for guest in [false, true] { actions.append(UIAction(title: guest ? "Share guest link" : "Share member link") { [weak self] _ in self?.share(guest: guest) }) }
-                if let read = session.metadata?.paper.isRead { actions.append(UIAction(title: read ? "Mark unread" : "Mark read") { [weak self] _ in guard let self else { return }; self.actionTask = Task { do { try await self.api.markRead(paperID: self.paperID, read: !read); await self.session.refresh() } catch { self.showError(error) } } }) }
+                if let read = session.metadata?.paper.isRead { actions.append(UIAction(title: read ? "Mark unread" : "Mark read") { [weak self] _ in guard let self else { return }; self.actionTask = Task { do { try await self.api.markRead(paperID: self.paperID, read: !read); await self.session.refresh() } catch { self.session.handleServerError(error); self.showError(error) } } }) }
             }
-            let presenters = currentPresenters.isEmpty ? (session.metadata?.presenters ?? []) : currentPresenters
+            let presenters = online ? (currentPresenters.isEmpty ? (session.metadata?.presenters ?? []) : currentPresenters) : []
             for person in presenters { actions.append(UIAction(title: "Follow \(person.nickname)") { [weak self] _ in self?.followID = person.id }) }
             if followID != nil { actions.append(UIAction(title: "Stop following") { [weak self] _ in self?.followID = nil }) }
             items.append(menuButton("ellipsis.circle", "More", "reader.more", UIMenu(children: actions)))
         }
         toolbar.setControls(items)
+    }
+    private func pinPaper() {
+        guard offlineAction == nil else { return }
+        offlineAction = Task { [weak self] in
+            guard let self else { return }
+            defer { offlineAction = nil; buildToolbar() }
+            do { try await session.pin(validatePDF: { (PDFDocument(data: $0)?.pageCount ?? 0) > 0 }) }
+            catch where !Task.isCancelled { showError(error) }
+            catch { }
+        }
+        buildToolbar()
     }
     private func requestClose() {
         persist()
@@ -742,10 +791,10 @@ import PencilKit
     private func updateTools() {
         for (index, overlay) in overlays {
             let widthScale = (pdfView.document?.page(at: index - 1)).map { geometry(page: $0, overlay: overlay).scale(size: overlay.bounds.size) } ?? 1
-            overlay.editingEnabled = session.metadata?.canEdit == true && !overlay.failedWrite
+            overlay.editingEnabled = session.canEdit && !overlay.failedWrite
             overlay.readerTool = tool
             overlay.textTap?.isEnabled = tool == .text
-            overlay.canvas.isUserInteractionEnabled = session.metadata?.canEdit == true && !overlay.failedWrite && tool != .text
+            overlay.canvas.isUserInteractionEnabled = session.canEdit && !overlay.failedWrite && tool != .text
             guard widthScale.isFinite, widthScale > 0 else { continue }
             let key = tool.rawValue + ":" + (colors[tool] ?? "") + ":" + String(Double(thickness)) + ":" + String(Int((widthScale * 1_000_000).rounded()))
             guard overlay.configuredToolKey != key else { continue }; overlay.configuredToolKey = key
@@ -988,7 +1037,7 @@ import PencilKit
         present(alert, animated: true)
     }
     @objc private func textTapped(_ tap: UITapGestureRecognizer) {
-        guard tool == .text, session.metadata?.canEdit == true, let overlay = tap.view as? ReaderPageView, let index = overlays.first(where: { $0.value === overlay })?.key, let page = pdfView.document?.page(at: index - 1) else { return }
+        guard tool == .text, session.canEdit, let overlay = tap.view as? ReaderPageView, let index = overlays.first(where: { $0.value === overlay })?.key, let page = pdfView.document?.page(at: index - 1) else { return }
         followID = nil
         let position = geometry(page: page, overlay: overlay).normalized(tap.location(in: overlay), size: overlay.bounds.size)
         let hit = overlay.annotationID(at: tap.location(in: overlay), tolerance: inspectionTolerance(overlay))
@@ -1012,14 +1061,14 @@ import PencilKit
         present(alert, animated: true)
     }
     func saveViewport() {
-        guard let key = viewportKey, session.metadata != nil, pdfView.document != nil, !applyingPosition, followID == nil,
-              key == ReaderViewport.key(owner: session.api.storageIdentity, paperID: paperID) else { return }
+        guard let key = viewportKey, let owner = session.viewportOwner, pdfView.document != nil, !applyingPosition, followID == nil,
+              key == ReaderViewport.key(owner: owner, paperID: paperID) else { return }
         ReaderViewport(position: position(), horizontal: horizontalPosition()).save(key: key, in: preferences)
     }
     private func restoreViewport() {
-        guard let document = pdfView.document, session.metadata != nil else { return }
-        let key = ReaderViewport.key(owner: session.api.storageIdentity, paperID: paperID)
-        // Bind only after fresh authorization. A follow link owns the opening viewport.
+        guard let document = pdfView.document, let owner = session.viewportOwner else { return }
+        let key = ReaderViewport.key(owner: owner, paperID: paperID)
+        // Bind only after authorization. A follow link owns the opening viewport.
         if followID == nil, let viewport = ReaderViewport.saved(key: key, in: preferences), viewport.position.page <= document.pageCount {
             seek(viewport.position, horizontal: viewport.horizontal)
         }
@@ -1036,27 +1085,27 @@ import PencilKit
         return ReadingPosition(page: document.index(for: page) + 1, scroll: Double(min(1, max(0, (pdfView.bounds.minY - rect.minY) / max(0.01, rect.height)))), zoom: Double(min(3, max(0.5, pdfView.scaleFactor / max(0.01, pdfView.scaleFactorForSizeToFit)))))
     }
     private func updatePresence() async {
-        guard visible, session.metadata != nil, UIApplication.shared.applicationState == .active, !Task.isCancelled else { return }
+        guard visible, session.metadata != nil, !session.connectionUnavailable, UIApplication.shared.applicationState == .active, !Task.isCancelled else { return }
         do {
             let people: [Presenter]
-            if session.metadata?.canEdit == true { people = try await publishPresence(presenting: presentingPosition && session.metadata?.guest == false, position: position()).presenters }
+            if session.canEdit { people = try await publishPresence(presenting: presentingPosition && session.metadata?.guest == false, position: position()).presenters }
             else { people = try await api.presenters(paperID: paperID) }
-            guard visible, UIApplication.shared.applicationState == .active, !Task.isCancelled else { return }
+            guard visible, session.metadata != nil, !session.connectionUnavailable, UIApplication.shared.applicationState == .active, !Task.isCancelled else { return }
             currentPresenters = people; buildToolbar()
             guard !contact, let person = people.first(where: { $0.id == followID }) else { return }
             seek(ReadingPosition(page: person.page, scroll: person.scroll, zoom: person.zoom))
-        } catch { toolbar.accessibilityValue = error.localizedDescription }
+        } catch { session.handleServerError(error); toolbar.accessibilityValue = error.localizedDescription }
     }
     private func share(guest: Bool) {
         actionTask?.cancel()
         actionTask = Task { do {
-            guard visible, UIApplication.shared.applicationState == .active, session.metadata?.guest == false, session.metadata?.canEdit == true else { return }
+            guard visible, !session.connectionUnavailable, UIApplication.shared.applicationState == .active, session.metadata?.guest == false, session.canEdit else { return }
             presentingPosition = true
             _ = try await publishPresence(presenting: true, position: position())
             try Task.checkCancellation()
             let url = try await api.share(paperID: paperID, guest: guest)
             try Task.checkCancellation(); shareItems([url])
-        } catch { showError(error) } }
+        } catch { session.handleServerError(error); showError(error) } }
     }
     private func shareItems(_ items: [Any], cleanupURL: URL? = nil) {
         guard visible, presentedViewController == nil else { if let cleanupURL { try? FileManager.default.removeItem(at: cleanupURL) }; return }
@@ -1066,7 +1115,8 @@ import PencilKit
         present(sheet, animated: true)
     }
     private func exportPDF() {
-        guard let document = pdfView.document else { return }
+        session.recheckAccess()
+        guard session.metadata != nil, let document = pdfView.document else { return }
         let data: Data
         do { data = try ReaderExport.export(document: document, annotations: session.annotations, native: { self.session.nativeStroke(for: $0) }) }
         catch { showError(error); return }

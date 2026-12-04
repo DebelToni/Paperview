@@ -16,8 +16,13 @@ extension SpaceAPI: BoardService {
         struct Me: Decodable { var user: SpaceIdentity? }
         let me: Me = try await call(["me"])
         try Task.checkCancellation()
-        if let user = me.user { guard user.approved else { throw PaperError.unauthorized }; try bindAccount(user.id) }
-        else { try bindAnonymous() }
+        if let user = me.user {
+            guard user.approved else { OfflineAccess.shared.denyAccount(api: self); throw PaperError.unauthorized }
+            do { try bindAccount(user.id) } catch { OfflineAccess.shared.denyAccount(api: self); throw error }
+        } else {
+            if offlineSessionCookie != nil { OfflineAccess.shared.denyAccount(api: self) }
+            try bindAnonymous()
+        }
         return me.user
     }
     private func requireAccount() async throws { guard try await identity() != nil else { throw PaperError.unauthorized } }
@@ -129,18 +134,43 @@ extension SpaceAPI: BoardService {
         let result: SpacePaperUpload = try await call(["spaces", id, "papers", arxiv ? "arxiv" : "url"], method: "POST", body: json(["url": url]))
         guard result.paper.spaceID == id else { throw PaperError.invalidResponse }; return result
     }
-    private func multipart(id: String, suffix: String, data: Data, filename: String, mime: String, max: Int) async throws -> Data {
+    private func multipart(id: String, suffix: String, data: Data, filename: String, mime: String, max: Int, key: UUID? = nil) async throws -> Data {
         guard data.count <= max else { throw PaperError.oversized }
         let boundary = "Paperview-" + UUID().uuidString
         // Never interpolate untrusted filename/header bytes.
-        let name = filename.unicodeScalars.filter { CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._- ")).contains($0) }.map(String.init).joined()
+        let name = String(filename.prefix(255)).unicodeScalars.filter { CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._- ")).contains($0) }.map(String.init).joined()
         var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(name.isEmpty ? "upload" : name)\"\r\nContent-Type: \(mime)\r\n\r\n".utf8)
         body.append(data); body.append(Data("\r\n--\(boundary)--\r\n".utf8))
-        return try await nativeRequest(target: endpoint(["spaces", id, suffix]), method: "POST", body: body, contentType: "multipart/form-data; boundary=\(boundary)")
+        return try await nativeRequest(target: endpoint(["spaces", id, suffix]), method: "POST", body: body, contentType: "multipart/form-data; boundary=\(boundary)", idempotencyKey: key)
     }
     func uploadPDF(id: String, data: Data, filename: String) async throws -> SpacePaperUpload {
         let result = try JSONDecoder().decode(SpacePaperUpload.self, from: await multipart(id: id, suffix: "papers", data: data, filename: filename, mime: "application/pdf", max: 40 * 1024 * 1024))
         guard result.paper.spaceID == id else { throw PaperError.invalidResponse }; return result
+    }
+    /// This path is itself the capability boundary. Servers that predate keyed
+    /// uploads cannot process it, even during a rolling upgrade. Never fall back.
+    func uploadQueuedPDF(id: String, accountID: String, key: UUID, data: Data, filename: String,
+                         checkAccess: @MainActor () throws -> Void) async throws -> SpacePaperUpload {
+        guard Self.validPathID(id) else { throw PaperError.invalidURL }
+        try checkAccess()
+        guard offlineSessionCookie != nil else { throw OfflineUploadError.accountDenied }
+        do {
+            guard try await identity()?.id == accountID else { throw PaperError.unauthorized }
+        } catch let error as PaperError where error.deniesAccess {
+            throw OfflineUploadError.accountDenied
+        }
+        try checkAccess()
+        let membership: SpaceListing
+        do { membership = try await listing() }
+        catch let error as PaperError where error.deniesAccess { throw OfflineUploadError.accountDenied }
+        guard membership.spaces.contains(where: { $0.id == id && $0.member }) else { throw OfflineUploadError.destinationDenied }
+        try checkAccess()
+        guard offlineSessionCookie != nil else { throw OfflineUploadError.accountDenied }
+        let response = try await multipart(id: id, suffix: "offline-papers", data: data, filename: filename,
+                                           mime: "application/pdf", max: OfflineUploadsStore.maxPDFBytes, key: key)
+        let result = try JSONDecoder().decode(SpacePaperUpload.self, from: response)
+        guard result.paper.spaceID == id, Self.validPathID(result.paper.id), result.revision >= 0 else { throw PaperError.invalidResponse }
+        return result
     }
     func mediaPreview(id: String, data: Data, filename: String) async throws -> SpaceMediaPreview {
         try JSONDecoder().decode(SpaceMediaPreview.self, from: await multipart(id: id, suffix: "media-preview", data: data, filename: filename, mime: "application/octet-stream", max: 16 * 1024 * 1024))

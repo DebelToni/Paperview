@@ -26,7 +26,7 @@ import WebKit
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     private var valid: Bool {
-        guard !closed, session.authorized, identity == api.storageIdentity,
+        guard !closed, session.canUseNetwork, identity == api.storageIdentity,
               let current = session.board.element(element.id), !current.deleted else { return false }
         return current.diagramType == "html" && current.text == element.text
     }

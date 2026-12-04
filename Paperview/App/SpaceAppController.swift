@@ -22,9 +22,13 @@ enum NativeSpaceRoute: Equatable {
 }
 
 /// WebKit holds authentication cookies. All Space documents and dashboard UI are native.
-@MainActor final class SpaceAppController: UINavigationController {
+@MainActor final class SpaceAppController: UINavigationController, WKHTTPCookieStoreObserver {
     private let bridge = WebBridge(origin: WebBridge.launchOrigin(arguments: ProcessInfo.processInfo.arguments), accountOrigin: WebBridge.launchAccountOrigin(arguments: ProcessInfo.processInfo.arguments))
     private var api: SpaceAPI?
+    private var uploads: OfflineUploads?
+    private var edits: OfflineEditSync?
+    private var routeGeneration = 0
+    private var syncTimer: Timer?
     private var login: BrowserController?
     private var pendingURL: URL?
     private var preparing = false
@@ -39,6 +43,15 @@ enum NativeSpaceRoute: Equatable {
         super.viewDidLoad()
         view.backgroundColor = .white; overrideUserInterfaceStyle = .light
         navigationBar.prefersLargeTitles = false
+        store.add(self)
+        NotificationCenter.default.addObserver(self, selector: #selector(accountDenied(_:)), name: OfflineAccess.denied, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(pauseClosedSync), name: UIApplication.willResignActiveNotification, object: nil)
+        syncTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard UIApplication.shared.applicationState == .active, let self, self.login == nil else { return }
+                self.uploads?.drain(); self.edits?.drain()
+            }
+        }
         #if DEBUG
         if let raw = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--space-test-route=") })?.split(separator: "=", maxSplits: 1).last,
            let url = URL(string: String(raw), relativeTo: bridge.origin)?.absoluteURL, bridge.trusts(url) { pendingURL = url }
@@ -54,11 +67,53 @@ enum NativeSpaceRoute: Equatable {
             Task { @MainActor in guard let self else { return }; completion(SpaceAPI(origin: self.bridge.origin, cookies: cookies)) }
         }
     }
+    @objc private func pauseClosedSync() { edits?.cancel() }
+    @objc private func accountDenied(_ note: Notification) {
+        guard let source = note.userInfo?["api"] as? SpaceAPI, let api, source.origin == api.origin,
+              let token = api.offlineSessionCookie?.value, source.offlineSessionCookie?.value == token else { return }
+        edits?.cancel(); uploads?.clearAccess()
+        for case let reader as PaperReaderController in viewControllers { reader.invalidateAccess() }
+        for case let board as BoardViewController in viewControllers { board.session.invalidateAccess() }
+        if !(topViewController is SpaceHomeController), login == nil { dismiss(animated: false); popToRootViewController(animated: false) }
+    }
+    deinit { syncTimer?.invalidate() }
+    func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
+        guard let old = api else { return }
+        freshAPI { [weak self] next in
+            guard let self, self.api === old, old.offlineSessionCookie?.value != next.offlineSessionCookie?.value else { return }
+            OfflineAccess.shared.activate(api: next)
+            self.invalidateSessions()
+            // Authentication web view finishes its own bootstrap with a new API instance.
+            if self.login == nil { self.dismiss(animated: false); self.prepareHome() }
+        }
+    }
     private func prepareHome() {
         guard !preparing else { return }; preparing = true
         freshAPI { [weak self] api in
             guard let self else { return }; self.preparing = false; self.api = api
+            OfflineAccess.shared.activate(api: api)
+            let uploads = OfflineUploads(api: api, storageDirectory: self.applicationStorage.appendingPathComponent("OfflineUploads", isDirectory: true))
+            self.uploads = uploads
+            let editsAPI = SpaceAPI(origin: api.origin, cookies: [api.offlineSessionCookie].compactMap { $0 })
+            let edits = OfflineEditSync(api: editsAPI, readerDirectory: self.applicationStorage.appendingPathComponent("ReaderSessions", isDirectory: true), boardDirectory: self.applicationStorage.appendingPathComponent("BoardSessions", isDirectory: true))
+            self.edits = edits
             let home = SpaceHomeController(api: api)
+            @MainActor func configureUploads(_ lease: OfflineAccess.Lease?) {
+                if let lease { uploads.setAccess(accountID: lease.accountID, spaces: lease.spaces) }
+                else { uploads.clearAccess() }
+            }
+            configureUploads(OfflineAccess.shared.lease(for: api))
+            home.onRefresh = { lease, online in configureUploads(lease); if online { uploads.drain(); edits.drain() } }
+            home.onDenied = { [weak self] in self?.uploads?.clearAccess(); self?.edits?.cancel() }
+            home.onLibrary = { [weak self] in
+                guard let self else { return }
+                let library = OfflineLibraryController(api: api, openPaper: { [weak self] in self?.openPaper(.init(paperID: $0, followID: nil)) }, openBoard: { [weak self] in self?.openSpace($0) })
+                self.pushViewController(library, animated: true)
+            }
+            home.onUploads = { [weak self] in
+                guard let self else { return }
+                self.present(UINavigationController(rootViewController: OfflineUploadsController(uploads: uploads)), animated: true)
+            }
             home.onOpenSpace = { [weak self] in self?.openSpace($0) }
             home.onOpenPaper = { [weak self] in self?.openPaper(PaperRoute(paperID: $0, followID: nil)) }
             home.onSignIn = { [weak self] in self?.signIn() }
@@ -88,8 +143,19 @@ enum NativeSpaceRoute: Equatable {
     }
     private func openSpace(_ id: String) {
         guard let api, WebBridge.validID(id) else { return }
-        if let current = topViewController as? BoardViewController, current.session.spaceID == id { return }
+        if let current = viewControllers.compactMap({ $0 as? BoardViewController }).last(where: { $0.session.spaceID == id }) {
+            popToViewController(current, animated: true); return
+        }
+        routeGeneration += 1; let ticket = routeGeneration
+        Task {
+            await edits?.prepareToOpen(kind: .board, id: id)
+            guard routeGeneration == ticket, self.api === api, login == nil else { return }
+            pushBoard(id, api: api)
+        }
+    }
+    private func pushBoard(_ id: String, api: SpaceAPI) {
         let controller = BoardViewController(api: api, spaceID: id, storageDirectory: applicationStorage.appendingPathComponent("BoardSessions", isDirectory: true))
+        controller.offlineUploads = uploads
         controller.onOpenPaper = { [weak self] in self?.openPaper(PaperRoute(paperID: $0, followID: nil)) }
         controller.onInteractHTML = { [weak self, weak controller] element in
             guard let self, let controller else { return }
@@ -101,8 +167,17 @@ enum NativeSpaceRoute: Equatable {
     private func openPaper(_ route: PaperRoute) {
         guard !openingPaper, !(topViewController === openedReader && openedRoute == route) else { return }
         openingPaper = true
+        routeGeneration += 1; let ticket = routeGeneration
+        Task {
+            await edits?.prepareToOpen(kind: .paper, id: route.paperID)
+            guard routeGeneration == ticket, login == nil else { openingPaper = false; return }
+            pushPaper(route, ticket: ticket)
+        }
+    }
+    private func pushPaper(_ route: PaperRoute, ticket: Int) {
         freshAPI { [weak self] api in
             guard let self else { return }
+            guard self.routeGeneration == ticket, self.login == nil else { self.openingPaper = false; return }
             let reader = PaperReaderController(api: api, paperID: route.paperID, followID: route.followID, storageDirectory: self.applicationStorage.appendingPathComponent("ReaderSessions", isDirectory: true))
             self.openedReader = reader; self.openedRoute = route
             self.pushViewController(reader, animated: true)
@@ -135,6 +210,10 @@ enum NativeSpaceRoute: Equatable {
         login?.dismiss(animated: true) { [weak self] in self?.login = nil; self?.invalidateSessions(); self?.prepareHome() }
     }
     private func invalidateSessions() {
+        routeGeneration += 1; openingPaper = false
+        edits?.cancel(); uploads?.clearAccess()
+        for case let home as SpaceHomeController in viewControllers { home.invalidateSession() }
+        for case let reader as PaperReaderController in viewControllers { reader.invalidateAccess() }
         for case let board as BoardViewController in viewControllers { board.session.invalidateAccess() }
     }
     private func account() {
@@ -149,6 +228,7 @@ enum NativeSpaceRoute: Equatable {
         current.present(menu, animated: true)
     }
     private func signedOut() {
+        if let api { OfflineAccess.shared.revoke(api: api) }
         invalidateSessions()
         // Native logout revokes before this callback. Mirror only Space's human-session
         // deletion into WebKit, without clearing authority or other services' cookies.

@@ -10,12 +10,16 @@ import ImageIO
     let session: BoardSession
     var onOpenPaper: ((String) -> Void)?
     var onInteractHTML: ((BoardElement) -> Void)?
+    var offlineUploads: OfflineUploads?
     private(set) var engine: BoardEngine?
     private(set) var surface: BoardSurface?
     private var visuals: BoardVisualStore?
     private var boardContextMenu: UIContextMenuInteraction?
     private var visualGeneration: UInt64?
     private var visualPapers: [PaperInfo] = []
+    private var visualOffline = false
+    private var renderedMember = false
+    private weak var networkPresentation: UIViewController?
     private var timer: Timer?
     private let strip = UIStackView()
     private let scroll = UIScrollView()
@@ -49,6 +53,7 @@ import ImageIO
     private var pendingViewport: BoardViewport?
     private var viewportTimer: Timer?
     private var importBusy = false
+    private var queuedPDF = false
     private var pendingCreatedSelection: [String] = []
     private var quickEraseReturn: BoardTool?
     private var queuedErase = false
@@ -92,7 +97,7 @@ import ImageIO
             // Horizontal canvas gestures must not become full-screen Back gestures.
             gesture.isEnabled = false
         }
-        visuals?.resume(); startTimer(); changed()
+        session.recheckAccess(); visuals?.resume(); startTimer(); changed()
         if session.authorized, pendingJournal == nil { Task { await session.refresh() } }
     }
     override func viewDidAppear(_ animated: Bool) { super.viewDidAppear(animated); becomeFirstResponder() }
@@ -113,8 +118,9 @@ import ImageIO
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.viewIfLoaded?.window != nil, self.pendingJournal == nil else { return }
-                await self.session.refresh()
+                guard let self, self.viewIfLoaded?.window != nil else { return }
+                self.session.recheckAccess()
+                if self.pendingJournal == nil { await self.session.refresh() }
             }
         }
     }
@@ -122,7 +128,10 @@ import ImageIO
         timer?.invalidate(); timer = nil; persistViewport(); visuals?.suspend()
         if session.authorized { do { try session.persist() } catch { show(error) } }
     }
-    @objc private func resumed() { if viewIfLoaded?.window != nil { visuals?.resume(); startTimer(); Task { await session.refresh() } } }
+    @objc private func resumed() {
+        session.recheckAccess()
+        if viewIfLoaded?.window != nil { visuals?.resume(); startTimer(); Task { await session.refresh() } }
+    }
     private func open() {
         guard !opening else { return }; opening = true; status.isHidden = false; status.text = "Opening space…"; retry.isHidden = true
         Task {
@@ -149,13 +158,26 @@ import ImageIO
     private func changed() {
         guard isViewLoaded, !applying else { return }
         guard session.authorized, let snapshot = session.snapshot else {
-            surface?.cancelGesture(); surface?.removeFromSuperview(); surface = nil; engine = nil; boardContextMenu = nil
+            surface?.onToolContactEnded = nil; surface?.cancelGesture(); surface?.removeFromSuperview(); surface = nil; engine = nil; boardContextMenu = nil
+            pendingJournal = nil; pendingCreatedSelection = []; pendingViewport = nil; viewportTimer?.invalidate(); viewportTimer = nil
+            navigationItem.title = nil; navigationItem.prompt = nil
             visuals?.dispose(); visuals = nil; visualGeneration = nil; visualPapers = []
             presentedViewController?.dismiss(animated:false)
             status.isHidden = false; status.text = session.status; retry.isHidden = false; updateControls(); return
         }
         navigationItem.title = snapshot.space.title
-        if !snapshot.space.member, surface?.editable == true { surface?.editable = false }
+        if !snapshot.space.member, renderedMember {
+            pendingJournal = nil; pendingCreatedSelection = []; surface?.onToolContactEnded = nil
+            surface?.editable = false; surface?.cancelGesture(); surface?.removeFromSuperview(); surface = nil; engine = nil; boardContextMenu = nil
+            visuals?.dispose(); visuals = nil; visualGeneration = nil; visualPapers = []
+            presentedViewController?.dismiss(animated: false)
+        }
+        renderedMember = snapshot.space.member
+        if session.isOffline != visualOffline {
+            visualOffline = session.isOffline; visuals?.resetNetworkResources(); visualGeneration = nil
+            if visualOffline { networkPresentation?.dismiss(animated: false) }
+        }
+        navigationItem.prompt = session.isOffline ? "Offline" : nil
         if surface?.isUsingTool == true { updateControls(); return }
         do {
             if engine == nil {
@@ -193,7 +215,9 @@ import ImageIO
             status.isHidden = !retained
             if retained { status.text = "This edit is retained. Retry saving or export recovery before continuing." }
             retry.isHidden = !retained
-            navigationItem.prompt = pendingJournal != nil ? "Edit retained in memory; retry local saving" : session.dirty || !session.conflicts.isEmpty ? session.status : nil
+            if pendingJournal != nil { navigationItem.prompt = "Edit retained in memory; retry local saving" }
+            else if session.isOffline { navigationItem.prompt = session.dirty ? "Offline · Pending edits" : "Offline" }
+            else { navigationItem.prompt = session.dirty || !session.conflicts.isEmpty ? session.status : nil }
             updateControls()
         } catch { status.isHidden = false; status.text = error.localizedDescription; retry.isHidden = false; surface?.editable = false }
     }
@@ -344,10 +368,10 @@ import ImageIO
         colorButton.isEnabled = member; widthButton.isEnabled = member
         let elements = selectedElements
         selectionButton.isHidden = elements.isEmpty || surface?.isEditingText == true
-        let opensPaper = elements.count == 1 && elements[0].kind == .paper && elements[0].paperId != nil
+        let opensPaper = elements.count == 1 && elements[0].kind == .paper && elements[0].paperId.map(canOpenPaper) == true
         let rightItems = opensPaper ? [papersItem, openItem] : [papersItem]
         if navigationItem.rightBarButtonItems != rightItems { navigationItem.rightBarButtonItems = rightItems }
-        papersItem.isEnabled = session.authorized
+        papersItem.isEnabled = session.canUseNetwork
         colorButton.tintColor = BoardRenderer.color(surface?.editingTextElement?.stroke ?? elements.first?.stroke ?? stroke)
         widthButton.accessibilityValue = "\(elements.first?.strokeWidth ?? width)"
     }
@@ -388,13 +412,23 @@ import ImageIO
         let editable = session.snapshot?.space.member == true
         var groups: [UIMenuElement] = [UIMenu(title: "View", children: [action("Fit to content", "arrow.up.left.and.arrow.down.right") { self.surface?.fit() }, action("Zoom in", "plus.magnifyingglass") { self.surface?.zoom(by: 1.2) }, action("Zoom out", "minus.magnifyingglass") { self.surface?.zoom(by: 1/1.2) }])]
         if editable {
-            groups.append(UIMenu(title: "Add", children: [action("Paste", "clipboard") { self.paste() }, action("Image, video or PDF…", "photo.on.rectangle") { self.chooseFile() }, action("Import PDF URL…", "link") { self.importURLPrompt() }, action("Add diagram…", "square.stack.3d.up") { self.addDiagram() }]))
+            var additions = [action("Paste", "clipboard") { self.paste() }]
+            additions.append(action(session.isOffline ? "Image or PDF…" : "Image, video or PDF…", "photo.on.rectangle") { self.chooseFile() })
+            if session.canUseNetwork {
+                additions += [action("Import PDF URL…", "link") { self.importURLPrompt() }, action("Add diagram…", "square.stack.3d.up") { self.addDiagram() }]
+            }
+            groups.append(UIMenu(title: "Add", children: additions))
+        }
+        if session.isPinned {
+            groups.append(action("Remove offline copy", "arrow.down.circle.fill") { self.run { try self.session.unpin() } })
+        } else if session.canPin {
+            groups.append(action("Save board offline", "arrow.down.circle") { self.run { try await self.session.pin() } })
         }
         if surface?.isEditingText == true { groups.append(textStyleMenu()) }
-        if editable {
-            groups += [action("History", "clock.arrow.circlepath") { SpacePanels.presentHistory(from: self, api: self.api, session: self.session) }, action("Settings and invitation", "slider.horizontal.3") { SpacePanels.presentSettings(from: self, api: self.api, session: self.session) }, action("Agent access", "person.crop.square") { SpacePanels.presentAgents(from: self, api: self.api, session: self.session) }]
-        } else if session.authorized {
-            groups.append(action("Request to join", "person.badge.plus") { self.run { try await self.api.requestJoin(id: self.session.spaceID); await self.session.refresh() } })
+        if editable && session.canUseNetwork {
+            groups += [action("History", "clock.arrow.circlepath") { self.presentNetworkPanel(.history) }, action("Settings and invitation", "slider.horizontal.3") { self.presentNetworkPanel(.settings) }, action("Agent access", "person.crop.square") { self.presentNetworkPanel(.agents) }]
+        } else if !editable && session.canUseNetwork {
+            groups.append(action("Request to join", "person.badge.plus") { self.run { try self.requireNetwork(); try await self.api.requestJoin(id: self.session.spaceID); await self.session.refresh() } })
         }
         if !session.conflicts.isEmpty || session.hasPendingIntent { groups.append(action("Review conflicts", "exclamationmark.arrow.triangle.2.circlepath") { self.reviewConflicts() }) }
         groups.append(action("Export board JSON", "square.and.arrow.up") { self.exportDraft() })
@@ -404,17 +438,20 @@ import ImageIO
         let elements = selectedElements
         var items: [UIMenuElement] = []
         if let element = elements.first, elements.count == 1 {
-            if element.kind == .paper { items.append(action("Open PDF", "doc") { self.openElement(element) }); items += paperActions(element) }
-            if element.diagramType == "html" { items.append(action("Interact", "hand.tap") { self.onInteractHTML?(element) }) }
-            if let url = element.url, let target = safeExternal(url) {
+            if element.kind == .paper {
+                if element.paperId.map(canOpenPaper) == true { items.append(action("Open PDF", "doc") { self.openElement(element) }) }
+                items += paperActions(element)
+            }
+            if session.canUseNetwork, element.diagramType == "html" { items.append(action("Interact", "hand.tap") { self.openElement(element) }) }
+            if session.canUseNetwork, let url = element.url, let target = safeExternal(url) {
                 items.append(action("Open link", "link") { self.openLink(target) })
                 items.append(action("Copy source link", "doc.on.doc") { UIPasteboard.general.setItems([[UTType.url.identifier:target]],options:[.localOnly:true,.expirationDate:Date().addingTimeInterval(300)]) })
             }
-            if element.kind == .text {
+            if session.canUseNetwork, element.kind == .text {
                 let links = visuals?.links(for:element,width:element.width) ?? []
                 if !links.isEmpty { items.append(UIMenu(title:"Links",children:links.map { link in self.action(link.url.absoluteString,"link") { self.openLink(link.url) } })) }
             }
-            if element.kind == .image, let id = element.assetId, engine?.board.assets[id]?.mimeType == "video/mp4" { items.append(action("Play video", "play.fill") { self.playVideo(element) }) }
+            if session.canUseNetwork, element.kind == .image, let id = element.assetId, engine?.board.assets[id]?.mimeType == "video/mp4" { items.append(action("Play video", "play.fill") { self.playVideo(element) }) }
             if element.kind == .arrow { items.append(action("Convert to line", "line.diagonal") { self.changeStyle { $0.kind = .line } }) }
             let creator = session.snapshot?.creators[element.id]?.description ?? "Unknown"
             items.append(UIAction(title: "Created by \(creator)", attributes: .disabled) { _ in })
@@ -457,7 +494,8 @@ import ImageIO
     }
     private func paperActions(_ element: BoardElement) -> [UIMenuElement] {
         guard let id = element.paperId, let paper = session.snapshot?.papers.first(where: { $0.id == id }), session.snapshot?.space.member == true else { return [] }
-        var result: [UIMenuElement] = [action(paper.isRead == true ? "Mark unread" : "Mark read", "checkmark.circle") { self.run { try await self.api.markRead(paperID: id, read: paper.isRead != true); await self.session.refresh() } }, action("Edit cover title…", "text.cursor") { self.editCoverTitle(element, fallback: paper.title) }]
+        var result: [UIMenuElement] = [action("Edit cover title…", "text.cursor") { self.editCoverTitle(element, fallback: paper.title) }]
+        if session.canUseNetwork { result.insert(action(paper.isRead == true ? "Mark unread" : "Mark read", "checkmark.circle") { self.run { try self.requireNetwork(); try await self.api.markRead(paperID: id, read: paper.isRead != true); await self.session.refresh() } }, at: 0) }
         if element.paperView == "page" || visuals?.pdfPageCount(for: element) == 1 {
             result.append(action(element.paperView == "page" ? "Show as card" : "Show as image", "doc.richtext") { self.changeStyle { $0.paperView = element.paperView == "page" ? "card" : "page" } })
         }
@@ -478,8 +516,16 @@ import ImageIO
     private func action(_ title: String, _ symbol: String?, destructive: Bool = false, _ body: @escaping () -> Void) -> UIAction {
         UIAction(title: title, image: symbol.flatMap(UIImage.init(systemName:)), attributes: destructive ? .destructive : []) { _ in body() }
     }
-    @objc private func showPapers() {
-        SpacePanels.presentPapers(from: self, api: api, session: session, onOpenPaper: onOpenPaper, onAddPaper: { [weak self] in self?.chooseFile(onlyPDF: true) })
+    @objc private func showPapers() { presentNetworkPanel(.papers) }
+    private func presentNetworkPanel(_ kind: SpacePanels.Kind) {
+        guard session.canUseNetwork else { return }
+        SpacePanels.present(kind: kind, from: self, api: api, session: session, onOpenPaper: { [weak self] id in
+            guard let self, self.canOpenPaper(id) else { return }; self.onOpenPaper?(id)
+        }, onAddPaper: { [weak self] in self?.chooseFile(onlyPDF: true) })
+        networkPresentation = presentedViewController
+    }
+    private func canOpenPaper(_ id: String) -> Bool {
+        session.canUseNetwork || (session.authorized && OfflineLibrary.shared.isAvailable(api: api, kind: .paper, id: id))
     }
     @objc private func openSelectedPaper() {
         let elements = selectedElements
@@ -487,9 +533,13 @@ import ImageIO
         openElement(elements[0])
     }
     private func openElement(_ element: BoardElement?) {
-        guard let element else { return }
-        if element.kind == .paper, let id = element.paperId { onOpenPaper?(id) }
-        else if element.diagramType == "html" { onInteractHTML?(element) }
+        guard let element, session.authorized else { return }
+        if element.kind == .paper, let id = element.paperId {
+            guard canOpenPaper(id) else { show(BoardError.invalidDocument("This PDF isn’t saved offline.")); return }
+            onOpenPaper?(id)
+        } else if element.diagramType == "html" {
+            guard session.canUseNetwork else { return }; onInteractHTML?(element); networkPresentation = presentedViewController
+        }
         else if element.kind == .image, let id = element.assetId, engine?.board.assets[id]?.mimeType == "video/mp4" { playVideo(element) }
         else if let link = element.url, let url = safeExternal(link) { openLink(url) }
     }
@@ -498,7 +548,7 @@ import ImageIO
         guard let url = URL(string: raw), ["http","https","mailto"].contains(url.scheme?.lowercased() ?? ""), url.user == nil, url.password == nil else { return nil }; return url
     }
     private func playVideo(_ element: BoardElement) {
-        do { guard let visuals else { return }; let player = AVPlayerViewController(); player.player = AVPlayer(url: try visuals.videoURL(for: element)); present(player, animated: true) { player.player?.play() } }
+        do { try requireNetwork(); guard let visuals else { return }; let player = AVPlayerViewController(); player.player = AVPlayer(url: try visuals.videoURL(for: element)); networkPresentation = player; present(player, animated: true) { player.player?.play() } }
         catch { show(error) }
     }
     private func reviewConflicts() {
@@ -559,20 +609,20 @@ import ImageIO
         })
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel)); present(alert, animated: true)
     }
-    private var viewportKey: String { "space:canvas:native:v2:\(api.storageIdentity):\(session.spaceID)" }
+    private var viewportKey: String? { session.storageIdentity.map { "space:canvas:native:v2:\($0):\(session.spaceID)" } }
     private func viewportChanged(_ viewport: BoardViewport) {
         pendingViewport = viewport
         if viewportTimer == nil { viewportTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: false) { [weak self] _ in Task { @MainActor in self?.persistViewport() } } }
     }
     private func persistViewport() {
         viewportTimer?.invalidate(); viewportTimer = nil
-        guard session.authorized, let viewport = pendingViewport, let surface, surface.bounds.width > 0, surface.bounds.height > 0 else { return }
+        guard let viewportKey, let viewport = pendingViewport, let surface, surface.bounds.width > 0, surface.bounds.height > 0 else { return }
         let saved = SavedViewport(center: viewport.world(CGPoint(x: surface.bounds.midX, y: surface.bounds.midY)), zoom: viewport.zoom)
         guard let data = try? JSONEncoder().encode(saved) else { return }
         UserDefaults.standard.set(data, forKey: viewportKey)
     }
     private func loadViewport() -> BoardViewport? {
-        guard let surface, let data = UserDefaults.standard.data(forKey: viewportKey), let value = try? JSONDecoder().decode(SavedViewport.self, from: data), value.zoom.isFinite, (0.05...8).contains(value.zoom), [value.center.x,value.center.y].allSatisfy({ $0.isFinite && abs($0) <= 1e9 }) else { return nil }
+        guard let surface, let viewportKey, let data = UserDefaults.standard.data(forKey: viewportKey), let value = try? JSONDecoder().decode(SavedViewport.self, from: data), value.zoom.isFinite, (0.05...8).contains(value.zoom), [value.center.x,value.center.y].allSatisfy({ $0.isFinite && abs($0) <= 1e9 }) else { return nil }
         return BoardViewport(x: surface.bounds.midX-value.center.x*value.zoom, y: surface.bounds.midY-value.center.y*value.zoom, zoom: value.zoom)
     }
     private func show(_ error: Error) {
@@ -580,13 +630,24 @@ import ImageIO
         let alert = UIAlertController(title: "Space", message: error.localizedDescription, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default)); present(alert, animated: true)
     }
-    private func run(_ action: @escaping @MainActor () async throws -> Void) { Task { do { try await action(); changed() } catch { show(error) } } }
+    private func requireNetwork() throws {
+        guard session.canUseNetwork else { throw URLError(.notConnectedToInternet) }
+    }
+    private func run(_ action: @escaping @MainActor () async throws -> Void) {
+        Task { do { try await action(); changed() } catch { session.reportDenial(error); show(error) } }
+    }
     private func runImport(_ action: @escaping @MainActor () async throws -> Void) {
         guard !importBusy else { show(BoardError.invalidDocument("An import is already in progress.")); return }
-        importBusy = true
+        importBusy = true; queuedPDF = false
         Task {
             defer { importBusy = false }
-            do { try await action(); changed() } catch { show(error) }
+            do {
+                try await action(); changed()
+                if queuedPDF, session.authorized, presentedViewController == nil {
+                    let alert = UIAlertController(title: "PDF upload queued", message: "Find it in Papers after it uploads.", preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "OK", style: .default)); present(alert, animated: true)
+                }
+            } catch { session.reportDenial(error); show(error) }
         }
     }
     private func textPrompt(_ title: String, value: String = "", action: @escaping (String) -> Void) {
@@ -672,7 +733,8 @@ import ImageIO
 
     private func chooseFile(onlyPDF: Bool = false) {
         guard session.snapshot?.space.member == true, !importBusy else { return }
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: onlyPDF ? [.pdf] : [.image,.movie,.pdf], asCopy: true)
+        let types: [UTType] = onlyPDF ? [.pdf] : session.isOffline ? [.image, .pdf] : [.image, .movie, .pdf]
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
         picker.allowsMultipleSelection = true; picker.delegate = self; present(picker, animated: true)
     }
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
@@ -690,14 +752,25 @@ import ImageIO
         }
     }
     private func importData(_ data: Data, type: UTType, filename: String, at point: BoardPoint) async throws {
-        guard session.snapshot?.space.member == true, session.conflicts.isEmpty, pendingJournal == nil else { throw BoardError.invalidDocument("Resolve pending board edits before importing.") }
+        guard session.snapshot?.space.member == true else { throw BoardError.notAuthorized }
         if type.conforms(to: .pdf) {
             guard data.count <= 40 * 1024 * 1024 else { throw PaperError.oversized }
+            try await session.preparePDFImport()
+            if session.isOffline {
+                guard let offlineUploads else { throw BoardError.invalidDocument("PDF uploads are unavailable.") }
+                try await offlineUploads.enqueue(spaceID: session.spaceID, data: data, filename: filename)
+                queuedPDF = true; return
+            }
+            guard session.conflicts.isEmpty, pendingJournal == nil else { throw BoardError.invalidDocument("Resolve pending board edits before importing.") }
             let result = try await api.uploadPDF(id: session.spaceID, data: data, filename: filename)
             await session.refresh(); try addPaper(result.paper, at: point)
-        } else if type.conforms(to: .movie) || type == .gif {
+            return
+        }
+        guard session.conflicts.isEmpty, pendingJournal == nil else { throw BoardError.invalidDocument("Resolve pending board edits before importing.") }
+        if type.conforms(to: .movie) || type == .gif {
+            try requireNetwork()
             let result = try await api.mediaPreview(id: session.spaceID, data: data, filename: filename)
-            guard session.authorized else { throw BoardError.notAuthorized }
+            guard session.canUseNetwork else { throw BoardError.notAuthorized }
             let scale = min(1,640/max(1,result.width),480/max(1,result.height))
             let assetId = UUID().uuidString
             var element = BoardElement(kind: .image); element.assetId = assetId; element.videoAutoplay = result.autoplay
@@ -719,6 +792,7 @@ import ImageIO
         } else { throw BoardError.invalidDocument("Use an image, video or PDF.") }
     }
     private func openLink(_ url: URL) {
+        guard session.canUseNetwork else { return }
         if NativeSpaceRoute.parse(url,bridge:WebBridge(origin:api.origin)) != nil, let app = navigationController as? SpaceAppController { app.open(url) }
         else { UIApplication.shared.open(url) }
     }
@@ -750,12 +824,13 @@ import ImageIO
     }
     private func importText(_ text: String, at point: BoardPoint) async throws {
         guard text.count <= 100000 else { throw BoardError.invalidDocument("Pasted text exceeds 100,000 characters.") }
+        guard session.canUseNetwork else { try addText(text, at: point); return }
         let source = text.trimmingCharacters(in:.whitespacesAndNewlines)
         if BoardURLImports.isYouTube(source) {
             let preview: BoardYouTubePreview
             do { preview = try await api.youtubePreview(url: source) }
             catch {
-                if (error as? PaperError)?.deniesAccess == true { session.invalidateAccess(); throw error }
+                if (error as? PaperError)?.deniesAccess == true { throw error }
                 try addText(text, at: point)
                 throw BoardError.invalidDocument("YouTube preview unavailable. The link was kept: \(error.localizedDescription)")
             }
@@ -787,21 +862,26 @@ import ImageIO
         surface?.select([element.id])
     }
     private func importURLPrompt() {
+        guard session.canUseNetwork else { return }
         textPrompt("PDF URL") { url in let point = self.center; self.runImport {
+            try self.requireNetwork()
             guard let parsed = URL(string:url), ["http","https"].contains(parsed.scheme?.lowercased() ?? "") else { throw PaperError.invalidURL }
             let arxiv = ["arxiv.org","www.arxiv.org"].contains(parsed.host?.lowercased() ?? "")
             let result = try await self.api.importPaper(id:self.session.spaceID,url:url,arxiv:arxiv); await self.session.refresh(); try self.addPaper(result.paper,at:point,sourceURL:url)
         } }
     }
     private func addDiagram() {
+        guard session.canUseNetwork else { return }
         let menu = UIAlertController(title:"Diagram",message:nil,preferredStyle:.actionSheet)
         for format in ["svg","mermaid","html"] {
             menu.addAction(UIAlertAction(title:format.uppercased(),style:.default) { _ in
                 let editor = BoardSourceController(title:format.uppercased(),source:"") { source in
                     let point = self.center
                     await self.session.refresh()
+                    try self.requireNetwork()
                     guard self.session.snapshot?.space.member == true, !self.session.hasPendingIntent, self.pendingJournal == nil, !self.session.hasUnconvertedInk, !self.session.dirty, self.session.conflicts.isEmpty, let snapshot = self.session.snapshot else { throw BoardError.invalidDocument("Save or resolve board edits before adding a diagram.") }
-                    _ = try await self.api.diagram(id:self.session.spaceID,revision:snapshot.space.revision,format:format,source:source,x:point.x,y:point.y)
+                    do { _ = try await self.api.diagram(id:self.session.spaceID,revision:snapshot.space.revision,format:format,source:source,x:point.x,y:point.y) }
+                    catch { self.session.reportDenial(error); throw error }
                     await self.session.refresh()
                     return true
                 }
@@ -811,7 +891,8 @@ import ImageIO
         menu.addAction(UIAlertAction(title:"Cancel",style:.cancel)); menu.popoverPresentationController?.sourceView = moreButton; present(menu,animated:true)
     }
     func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
-        self.session.snapshot?.space.member == true && session.hasItemsConforming(toTypeIdentifiers:[UTType.pdf.identifier,UTType.image.identifier,UTType.movie.identifier,UTType.plainText.identifier])
+        let types = [UTType.pdf.identifier, UTType.image.identifier, UTType.plainText.identifier] + (self.session.canUseNetwork ? [UTType.movie.identifier] : [])
+        return self.session.snapshot?.space.member == true && session.hasItemsConforming(toTypeIdentifiers: types)
     }
     func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal { UIDropProposal(operation:.copy) }
     func dropInteraction(_ interaction: UIDropInteraction, performDrop drop: UIDropSession) {
@@ -847,7 +928,10 @@ import ImageIO
                     }
                     try await self.importData(data, type: type, filename: provider.suggestedName ?? "upload", at: target)
                 } else { throw BoardError.invalidDocument("The dropped item is not an image, video, PDF or text.") }
-                } catch { failures.append("Item \(index + 1): \(error.localizedDescription)") }
+                } catch {
+                    self.session.reportDenial(error)
+                    failures.append("Item \(index + 1): \(error.localizedDescription)")
+                }
             }
             if !failures.isEmpty { throw BoardError.invalidDocument(failures.joined(separator: "\n")) }
         }
